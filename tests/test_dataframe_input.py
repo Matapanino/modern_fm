@@ -64,10 +64,11 @@ def test_polars_input_parity():
     np.testing.assert_array_equal(m_pl.predict(df), m_np.predict(X))
 
 
-def test_polars_names_on_validation():
+def test_polars_names_on_validation(monkeypatch):
     from modern_fm.fm import _validate_X
 
     pl = pytest.importorskip("polars")
+    monkeypatch.delattr(pl.DataFrame, "__dataframe__", raising=False)
     frame = pl.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
     estimator = FMRegressor()
     _validate_X(estimator, frame, reset=True)

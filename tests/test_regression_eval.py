@@ -103,3 +103,32 @@ def test_training_warm_metric(model, kwargs):
     reg.set_params(max_iter=1).fit(X, Y, **kwargs)
     clean.fit(X, Y, **kwargs)
     np.testing.assert_allclose(reg.predict(X), clean.predict(X))
+
+
+@pytest.mark.parametrize("model,kwargs", MODELS)
+def test_training_equivalent_validation_losses(model, kwargs):
+    from copy import deepcopy
+
+    def half_mse(y, p):
+        return 0.5 * np.mean((p - y) ** 2)
+
+    reg = model(
+        max_iter=4, patience=2, min_delta=1e6, random_state=14, optimizer="adam", warm_start=True
+    )
+    reg.fit(X, Y, **kwargs)
+    other = deepcopy(reg)
+    reg.fit(X, Y, eval_set=(X, Y), **kwargs)
+    other.fit(X, Y, eval_set=(X, Y), eval_metric=half_mse, **kwargs)
+    assert reg.n_iter_ == other.n_iter_ == 3
+    np.testing.assert_array_equal(reg.predict(X), other.predict(X))
+    reg.fit(X, Y, **kwargs)
+    other.fit(X, Y, **kwargs)
+    np.testing.assert_array_equal(reg.predict(X), other.predict(X))
+
+
+@pytest.mark.parametrize("model,kwargs", MODELS)
+def test_training_reordered_validation_columns(model, kwargs):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame(X, columns=["a", "b"])
+    with pytest.raises(ValueError, match="feature names"):
+        model(max_iter=1).fit(frame, Y, eval_set=(frame[["b", "a"]], Y), **kwargs)
