@@ -18,6 +18,8 @@ hand-off round-trips through the Rust kernel (see docs/roadmap.md).
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.utils.multiclass import check_classification_targets, unique_labels
@@ -27,7 +29,8 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
-    normalize_eval_set,
+    regression_eval_set,
+    regression_metric,
     run_epochs,
     split_indices,
 )
@@ -153,7 +156,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
         self.n_iter_ = self.max_iter
         return self
 
-    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val):
+    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val, eval_metric=None):
         """Epoch-by-epoch FFM fit with early stopping.
 
         Metric is logistic logloss for `loss="logistic"`, squared error for
@@ -173,7 +176,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             X_tr, y_tr, sw_tr = X, y_train, sample_weight
             X_val, y_val = eval_val
         n_tr = X_tr.shape[0]
-        resumed = warm_resume(self)
+        resumed = warm_resume(self, isolated=loss == "squared")
         if resumed is None:
             init = init_ffm_params(rng, n_features, self.n_fields_, self.n_factors, self.init_scale)
             opt = None
@@ -199,6 +202,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             ftrl_state = new_ftrl_state(init[0], init[1], init[2]) if is_ftrl else None
         work = [init[0], init[1], init[2]]
         metric = logistic_loss if loss == "logistic" else squared_loss
+        if eval_metric is not None:
+            metric = eval_metric
 
         def train_epoch(e):
             work[0], work[1], work[2] = _backend.ffm_fit(
@@ -217,12 +222,15 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             return metric(y_val, scores)
 
         def snapshot():
-            return (work[0], work[1].copy(), work[2].copy())
+            state_copy = deepcopy(opt) if loss == "squared" else None
+            return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
             self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
         )
-        w0, w, V = best
+        w0, w, V, best_state = best
+        if best_state is not None:
+            self._opt_state = best_state
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
         self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)
@@ -658,7 +666,13 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
 
-    def fit(self, X, y, field_ids=None, sample_weight=None, eval_set=None):
+    def fit(
+        self, X, y, field_ids=None, sample_weight=None, eval_set=None, *, eval_metric=None
+    ):
+        """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
+        for early stopping only. The default is half mean squared error.
+        """
+        metric = regression_metric(eval_metric, self.early_stopping or eval_set is not None)
         self._validate_common()
         X = _validate_X(self, X, reset=True)
         n_rows, n_features = X.shape
@@ -671,9 +685,9 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         if self.early_stopping or eval_set is not None:
             eval_val = None
             if eval_set is not None:
-                Xv, yv = normalize_eval_set(eval_set)
-                eval_val = (_check_X(Xv, n_features), np.asarray(yv, dtype=np.float64))
-            return self._fit_es(X, y, y, "squared", sw, eval_val)
+                Xv, yv = regression_eval_set(eval_set)
+                eval_val = (_validate_X(self, Xv, reset=False), yv)
+            return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
         return self._fit_core(X, y, "squared", sample_weight=sw)
 
     def partial_fit(self, X, y, field_ids=None, sample_weight=None):

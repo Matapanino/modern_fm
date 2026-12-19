@@ -20,6 +20,7 @@ Rust kernel. See docs/roadmap.md.
 from __future__ import annotations
 
 import os
+from copy import copy, deepcopy
 
 import numpy as np
 import scipy.sparse as sp
@@ -31,7 +32,8 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
-    normalize_eval_set,
+    regression_eval_set,
+    regression_metric,
     run_epochs,
     split_indices,
 )
@@ -90,10 +92,24 @@ def _validate_X(estimator, X, *, reset):
     checks the feature count) while keeping our finite-error message, whose text
     contains 'NaN'/'infinity' so it also satisfies sklearn's nan/inf check.
     """
+    # Polars 2 removed the interchange hook used by older sklearn releases.
+    names = None
+    if type(X).__module__.startswith("polars.") and not hasattr(X, "__dataframe__"):
+        if hasattr(X, "columns"):
+            names = np.asarray(X.columns, dtype=object)
+            if not reset and hasattr(estimator, "feature_names_in_"):
+                if not np.array_equal(names, estimator.feature_names_in_):
+                    raise ValueError("The feature names and their order must match training")
+                # Names are checked above. Keep sklearn's shape and dtype checks.
+                estimator = copy(estimator)
+                del estimator.feature_names_in_
+                X = np.asarray(X)
     X = validate_data(
         estimator, X, accept_sparse="csr", dtype=np.float64,
         ensure_all_finite=False, reset=reset,
     )
+    if reset and names is not None and not hasattr(estimator, "feature_names_in_"):
+        estimator.feature_names_in_ = names
     data = X.data if sp.issparse(X) else X
     if not np.all(np.isfinite(data)):
         raise ValueError("X contains NaN or infinity, which modern_fm does not accept")
@@ -268,7 +284,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
         self.n_iter_ = self.max_iter
         return self
 
-    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val):
+    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val, eval_metric=None):
         """Epoch-by-epoch fit with early stopping (binary FM / regressor).
 
         `y_train` are the training targets (smoothed for logistic); `y_eval`
@@ -286,7 +302,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             X_tr, y_tr, sw_tr = X, y_train, sample_weight
             X_val, y_val = eval_val
         n_tr = X_tr.shape[0]
-        resumed = warm_resume(self)
+        resumed = warm_resume(self, isolated=loss == "squared")
         if resumed is None:
             init = init_fm_params(rng, n_features, self.n_factors, self.init_scale)
             opt = None
@@ -311,6 +327,8 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             ftrl_state = new_ftrl_state(init[0], init[1], init[2]) if is_ftrl else None
         work = [init[0], init[1], init[2]]
         metric = logistic_loss if loss == "logistic" else squared_loss
+        if eval_metric is not None:
+            metric = eval_metric
 
         def train_epoch(e):
             work[0], work[1], work[2] = _backend.fm_fit(
@@ -327,12 +345,15 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             return metric(y_val, _backend.fm_predict_fast(X_val, work[0], work[1], work[2]))
 
         def snapshot():
-            return (work[0], work[1].copy(), work[2].copy())
+            state_copy = deepcopy(opt) if loss == "squared" else None
+            return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
             self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
         )
-        w0, w, V = best
+        w0, w, V, best_state = best
+        if best_state is not None:
+            self._opt_state = best_state
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
         self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)
@@ -748,7 +769,11 @@ class FMRegressor(RegressorMixin, _FMBase):
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
 
-    def fit(self, X, y, sample_weight=None, eval_set=None):
+    def fit(self, X, y, sample_weight=None, eval_set=None, *, eval_metric=None):
+        """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
+        for early stopping only. The default is half mean squared error.
+        """
+        metric = regression_metric(eval_metric, self.early_stopping or eval_set is not None)
         self._validate_common()
         X = _validate_X(self, X, reset=True)
         sw = _check_sample_weight(sample_weight, X.shape[0])
@@ -759,9 +784,9 @@ class FMRegressor(RegressorMixin, _FMBase):
         if self.early_stopping or eval_set is not None:
             eval_val = None
             if eval_set is not None:
-                Xv, yv = normalize_eval_set(eval_set)
-                eval_val = (_check_X(Xv, X.shape[1]), np.asarray(yv, dtype=np.float64))
-            return self._fit_es(X, y, y, "squared", sw, eval_val)
+                Xv, yv = regression_eval_set(eval_set)
+                eval_val = (_validate_X(self, Xv, reset=False), yv)
+            return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
         return self._fit_core(X, y, "squared", sample_weight=sw)
 
     def partial_fit(self, X, y, sample_weight=None):

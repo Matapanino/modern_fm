@@ -3,6 +3,13 @@
 All notable changes to `modern_fm` are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Preserve column names and check column order with Polars 2 on older scikit-learn.
+- Validate FM and FFM regression targets for early stopping. A single-column
+  validation target now produces one error per observation.
+- Allow a fit-only `eval_metric` callable for FM and FFM regression early stopping.
+
 ## [1.1.2] - 2026-09-05
 
 - Reject unknown evaluation classes consistently in FM, FFM and FwFM before
