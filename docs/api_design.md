@@ -56,6 +56,19 @@ FMClassifier.load_model(path)
 `FMRegressor` is identical minus `loss`/`class_weight`/`label_smoothing`/
 `predict_proba`/`decision_function` (loss is squared error).
 
+### Regression validation for FM and FFM
+
+Both regressors accept the keyword-only `eval_metric` in `fit`. With an explicit
+`eval_set` or `early_stopping=True`, a callable receives two one-dimensional
+arrays `(y_true, y_pred)` each epoch. Return a finite real scalar to minimize.
+For example, use `eval_metric=mean_absolute_error` from `sklearn.metrics`.
+Negate a score when larger values are better. The default `None` uses half
+the mean squared error. Training always optimizes squared loss. The callback
+is scoped to this call and is never saved with the estimator.
+
+Validation targets must be finite and match the number of validation rows.
+A single-column target is flattened with a warning, as in training.
+
 ## FFMClassifier / FFMRegressor
 
 Field information is **explicit and required** in v0.1 — automatic field

@@ -27,7 +27,8 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
-    normalize_eval_set,
+    regression_eval_set,
+    regression_metric,
     run_epochs,
     split_indices,
 )
@@ -153,7 +154,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
         self.n_iter_ = self.max_iter
         return self
 
-    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val):
+    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val, eval_metric=None):
         """Epoch-by-epoch FFM fit with early stopping.
 
         Metric is logistic logloss for `loss="logistic"`, squared error for
@@ -199,6 +200,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             ftrl_state = new_ftrl_state(init[0], init[1], init[2]) if is_ftrl else None
         work = [init[0], init[1], init[2]]
         metric = logistic_loss if loss == "logistic" else squared_loss
+        if eval_metric is not None:
+            metric = eval_metric
 
         def train_epoch(e):
             work[0], work[1], work[2] = _backend.ffm_fit(
@@ -658,7 +661,13 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
 
-    def fit(self, X, y, field_ids=None, sample_weight=None, eval_set=None):
+    def fit(
+        self, X, y, field_ids=None, sample_weight=None, eval_set=None, *, eval_metric=None
+    ):
+        """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
+        for early stopping only. The default is half mean squared error.
+        """
+        metric = regression_metric(eval_metric, self.early_stopping or eval_set is not None)
         self._validate_common()
         X = _validate_X(self, X, reset=True)
         n_rows, n_features = X.shape
@@ -671,9 +680,9 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         if self.early_stopping or eval_set is not None:
             eval_val = None
             if eval_set is not None:
-                Xv, yv = normalize_eval_set(eval_set)
-                eval_val = (_check_X(Xv, n_features), np.asarray(yv, dtype=np.float64))
-            return self._fit_es(X, y, y, "squared", sw, eval_val)
+                Xv, yv = regression_eval_set(eval_set)
+                eval_val = (_check_X(Xv, n_features), yv)
+            return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
         return self._fit_core(X, y, "squared", sample_weight=sw)
 
     def partial_fit(self, X, y, field_ids=None, sample_weight=None):

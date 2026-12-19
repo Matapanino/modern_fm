@@ -34,6 +34,34 @@ def normalize_eval_set(eval_set):
     return X_val, np.asarray(y_val)
 
 
+def regression_eval_set(eval_set):
+    """Keep prediction and target rows aligned before computing validation loss."""
+    X_val, y_val = normalize_eval_set(eval_set)
+    y_val = column_or_1d(y_val, warn=True).astype(np.float64, copy=False)
+    check_consistent_length(X_val, y_val)
+    if not np.isfinite(y_val).all():
+        raise ValueError("eval_set contains NaN or infinity")
+    return X_val, y_val
+
+
+def regression_metric(eval_metric, enabled):
+    """Validate a fit-only callback. None keeps the default squared loss."""
+    if eval_metric is None:
+        return None
+    if not callable(eval_metric):
+        raise ValueError("eval_metric must be callable")
+    if not enabled:
+        raise ValueError("eval_metric requires eval_set or early_stopping=True")
+
+    def evaluate(y, pred):
+        result = np.asarray(eval_metric(y, pred))
+        if result.ndim != 0 or result.dtype.kind not in "iuf" or not np.isfinite(result):
+            raise ValueError("eval_metric must return a finite real scalar")
+        return float(result)
+
+    return evaluate
+
+
 def classification_eval_set(eval_set, classes):
     """Validate evaluation targets before binary/softmax encoding (2026-09-05, WP6)."""
     X_val, y_val = normalize_eval_set(eval_set)
