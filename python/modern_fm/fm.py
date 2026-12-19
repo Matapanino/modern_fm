@@ -20,7 +20,7 @@ Rust kernel. See docs/roadmap.md.
 from __future__ import annotations
 
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 
 import numpy as np
 import scipy.sparse as sp
@@ -92,10 +92,24 @@ def _validate_X(estimator, X, *, reset):
     checks the feature count) while keeping our finite-error message, whose text
     contains 'NaN'/'infinity' so it also satisfies sklearn's nan/inf check.
     """
+    # Polars 2 removed the interchange hook used by older sklearn releases.
+    names = None
+    if type(X).__module__.startswith("polars.") and not hasattr(X, "__dataframe__"):
+        if hasattr(X, "columns"):
+            names = np.asarray(X.columns, dtype=object)
+            if not reset and hasattr(estimator, "feature_names_in_"):
+                if not np.array_equal(names, estimator.feature_names_in_):
+                    raise ValueError("The feature names and their order must match training")
+                # Names are checked above. Keep sklearn's shape and dtype checks.
+                estimator = copy(estimator)
+                del estimator.feature_names_in_
+                X = np.asarray(X)
     X = validate_data(
         estimator, X, accept_sparse="csr", dtype=np.float64,
         ensure_all_finite=False, reset=reset,
     )
+    if reset and names is not None and not hasattr(estimator, "feature_names_in_"):
+        estimator.feature_names_in_ = names
     data = X.data if sp.issparse(X) else X
     if not np.all(np.isfinite(data)):
         raise ValueError("X contains NaN or infinity, which modern_fm does not accept")
