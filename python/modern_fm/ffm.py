@@ -176,7 +176,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             X_tr, y_tr, sw_tr = X, y_train, sample_weight
             X_val, y_val = eval_val
         n_tr = X_tr.shape[0]
-        resumed = warm_resume(self, isolated=eval_metric is not None)
+        resumed = warm_resume(self, isolated=loss == "squared")
         if resumed is None:
             init = init_ffm_params(rng, n_features, self.n_fields_, self.n_factors, self.init_scale)
             opt = None
@@ -222,7 +222,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             return metric(y_val, scores)
 
         def snapshot():
-            state_copy = deepcopy(opt) if eval_metric is not None else None
+            state_copy = deepcopy(opt) if loss == "squared" else None
             return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
@@ -686,7 +686,7 @@ class FFMRegressor(RegressorMixin, _FFMBase):
             eval_val = None
             if eval_set is not None:
                 Xv, yv = regression_eval_set(eval_set)
-                eval_val = (_check_X(Xv, n_features), yv)
+                eval_val = (_validate_X(self, Xv, reset=False), yv)
             return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
         return self._fit_core(X, y, "squared", sample_weight=sw)
 

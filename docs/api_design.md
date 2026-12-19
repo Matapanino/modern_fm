@@ -68,7 +68,9 @@ Invalid callback results stop the fit with a `ValueError`. Training always optim
 is scoped to this call and is never saved with the estimator.
 
 Validation targets must be non-empty, finite and match the number of validation rows.
-A single-column target is flattened with a warning, as in training.
+A single-column target is flattened with a warning, as in training. When using
+named columns, keep the same names and order in both feature sets. Resuming a
+warm-started regression fit retains optimizer state from the best epoch.
 
 ## FFMClassifier / FFMRegressor
 
