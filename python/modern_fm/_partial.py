@@ -12,6 +12,8 @@ docs/api_design.md and docs/roadmap.md.
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import numpy as np
 from sklearn.utils.multiclass import _check_partial_fit_first_call
 from sklearn.utils.validation import column_or_1d
@@ -69,7 +71,7 @@ def partial_fit_classes(estimator, y, classes):
     return first_call, y
 
 
-def warm_resume(estimator):
+def warm_resume(estimator, *, isolated=False):
     """``warm_start`` continuation for ``fit``: returns ``(params, opt_state)`` of
     float64 copies to resume from when ``warm_start`` is set and the estimator is
     already fitted (persisting/creating ``_opt_state``), else ``None`` after
@@ -82,6 +84,9 @@ def warm_resume(estimator):
         opt = getattr(estimator, "_opt_state", None)
         if opt is None:
             opt = make_opt_state(estimator.optimizer, w0, w, V)
+        # A user metric can fail after several epochs. Only publish its winning state.
+        if isolated:
+            return (w0, w, V), deepcopy(opt)
         estimator._opt_state = opt
         return (w0, w, V), opt
     estimator._opt_state = None

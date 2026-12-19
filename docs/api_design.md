@@ -63,10 +63,11 @@ Both regressors accept the keyword-only `eval_metric` in `fit`. With an explicit
 arrays `(y_true, y_pred)` each epoch. Return a finite real scalar to minimize.
 For example, use `eval_metric=mean_absolute_error` from `sklearn.metrics`.
 Negate a score when larger values are better. The default `None` uses half
-the mean squared error. Training always optimizes squared loss. The callback
+the mean squared error. The units of `min_delta` follow the selected metric.
+Invalid callback results stop the fit with a `ValueError`. Training always optimizes squared loss. The callback
 is scoped to this call and is never saved with the estimator.
 
-Validation targets must be finite and match the number of validation rows.
+Validation targets must be non-empty, finite and match the number of validation rows.
 A single-column target is flattened with a warning, as in training.
 
 ## FFMClassifier / FFMRegressor

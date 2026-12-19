@@ -18,6 +18,8 @@ hand-off round-trips through the Rust kernel (see docs/roadmap.md).
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.utils.multiclass import check_classification_targets, unique_labels
@@ -174,7 +176,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             X_tr, y_tr, sw_tr = X, y_train, sample_weight
             X_val, y_val = eval_val
         n_tr = X_tr.shape[0]
-        resumed = warm_resume(self)
+        resumed = warm_resume(self, isolated=eval_metric is not None)
         if resumed is None:
             init = init_ffm_params(rng, n_features, self.n_fields_, self.n_factors, self.init_scale)
             opt = None
@@ -220,12 +222,15 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             return metric(y_val, scores)
 
         def snapshot():
-            return (work[0], work[1].copy(), work[2].copy())
+            state_copy = deepcopy(opt) if eval_metric is not None else None
+            return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
             self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
         )
-        w0, w, V = best
+        w0, w, V, best_state = best
+        if best_state is not None:
+            self._opt_state = best_state
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
         self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)

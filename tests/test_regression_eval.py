@@ -69,3 +69,37 @@ def test_training_column_parity(model, kwargs):
         col = model(**args).fit(X, Y, eval_set=[(X, Y[:, None])], **kwargs)
     np.testing.assert_array_equal(flat.predict(X), col.predict(X))
     assert flat.n_iter_ == col.n_iter_
+
+
+@pytest.mark.parametrize("val", [[], (X[:0], Y[:0])])
+def test_empty_eval_set(val):
+    with pytest.raises(ValueError, match="eval_set"):
+        es.regression_eval_set(val)
+
+
+def test_isolate_warm_state():
+    from modern_fm._partial import warm_resume
+
+    reg = FMRegressor(warm_start=True)
+    reg.w0_, reg.w_, reg.V_ = 1.0, np.ones(2), np.ones((2, 2))
+    reg._opt_state = {"state": [0.0, np.zeros(2), np.zeros((2, 2))]}
+    _, opt = warm_resume(reg, isolated=True)
+    opt["state"][1][:] = 3
+    np.testing.assert_array_equal(reg._opt_state["state"][1], 0)
+
+
+@pytest.mark.parametrize("model,kwargs", MODELS)
+def test_training_warm_metric(model, kwargs):
+    from copy import deepcopy
+
+    reg = model(max_iter=3, random_state=7, optimizer="adam", warm_start=True)
+    reg.fit(X, Y, **kwargs).fit(X, Y, **kwargs)
+    clean = deepcopy(reg)
+    with pytest.raises(ValueError, match="finite real scalar"):
+        reg.fit(X, Y, eval_set=(X, Y), eval_metric=lambda y, p: np.nan, **kwargs)
+    clean.set_params(max_iter=1).fit(X, Y, eval_set=(X, Y), **kwargs)
+    reg.fit(X, Y, eval_set=(X, Y), eval_metric=lambda y, p: 0.0, **kwargs)
+    np.testing.assert_allclose(reg.predict(X), clean.predict(X))
+    reg.set_params(max_iter=1).fit(X, Y, **kwargs)
+    clean.fit(X, Y, **kwargs)
+    np.testing.assert_allclose(reg.predict(X), clean.predict(X))

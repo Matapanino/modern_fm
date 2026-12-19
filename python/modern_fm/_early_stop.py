@@ -26,10 +26,10 @@ def split_indices(n_rows, validation_fraction, rng):
 
 def normalize_eval_set(eval_set):
     """Accept (X_val, y_val) or [(X_val, y_val), ...]; return (X_val, y_val)."""
-    item = eval_set[0] if isinstance(eval_set, list) else eval_set
     try:
+        item = eval_set[0] if isinstance(eval_set, list) else eval_set
         X_val, y_val = item
-    except (TypeError, ValueError) as exc:
+    except (IndexError, TypeError, ValueError) as exc:
         raise ValueError("eval_set must be (X_val, y_val) or a list of such tuples") from exc
     return X_val, np.asarray(y_val)
 
@@ -39,6 +39,8 @@ def regression_eval_set(eval_set):
     X_val, y_val = normalize_eval_set(eval_set)
     y_val = column_or_1d(y_val, warn=True).astype(np.float64, copy=False)
     check_consistent_length(X_val, y_val)
+    if y_val.size == 0:
+        raise ValueError("eval_set must contain at least one row")
     if not np.isfinite(y_val).all():
         raise ValueError("eval_set contains NaN or infinity")
     return X_val, y_val
