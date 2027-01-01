@@ -76,3 +76,18 @@ def test_incremental_training_is_rejected(cls):
         _model(cls, standardize_target=True).partial_fit(X, y)
     with pytest.raises(ValueError, match="standardize_target"):
         _model(cls, standardize_target=True, warm_start=True).fit(X, y)
+
+
+@pytest.mark.parametrize("cls", REGRESSORS)
+def test_min_delta_has_the_original_unit(cls):
+    X, y = _data()
+    val = _data(seed=1)
+    val = (val[0], MEAN + SCALE * val[1])
+    y = MEAN + SCALE * y
+    kw = dict(standardize_target=True, max_iter=30, patience=2)
+    free = _model(cls, **kw).fit(X, y, eval_set=val)
+    # An epoch improves half the mean squared error by far less than SCALE**2, but by
+    # more than 1, which would end a fit that compares standardized losses.
+    assert _model(cls, min_delta=1.0, **kw).fit(X, y, eval_set=val).n_iter_ > 3
+    assert _model(cls, min_delta=SCALE**2, **kw).fit(X, y, eval_set=val).n_iter_ == 3
+    assert free.n_iter_ >= 3

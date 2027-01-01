@@ -187,3 +187,35 @@ def test_missing_strings_unseen_in_fit_are_unknown():
                                   [[0, 0], [1, 0]])
     with pytest.raises(ValueError, match="unknown category"):
         CategoricalEncoder(handle_unknown="error").fit(X).transform(gap)
+
+
+def test_tied_quantiles_are_replaced_by_other_values():
+    """A column that is mostly zero keeps its full number of knots."""
+    x = np.r_[np.zeros(900), np.arange(1.0, 101.0)]
+    _, enc = _numeric(x, n_knots=8)
+    knots = enc.knots_[0]
+    assert len(knots) == 8 and knots[0] == 0.0 and knots[-1] == 100.0
+    assert np.diff(knots).max() < 30
+    _, enc = _numeric([0.0] * 50 + [1.0, 2.0], n_knots=8)
+    np.testing.assert_array_equal(enc.knots_[0], [0.0, 1.0, 2.0])
+
+
+def test_pandas_missing_values():
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame({
+        "number": pd.array([0.0, None, 2.0], dtype="Float64"),
+        "text": pd.array(["a", None, "b"], dtype="string"),
+    })
+    Z = CategoricalEncoder(numeric_features=[0], n_knots=2).fit_transform(frame)
+    np.testing.assert_allclose(
+        Z.toarray(), [[0, 1, 0, 1, 0, 0], [1, 0, 0, 0, 0, 1], [0, 0, 1, 0, 1, 0]]
+    )
+
+
+def test_encoder_pickled_by_an_older_version():
+    X = np.array([[0, 10], [1, 20]])
+    enc = CategoricalEncoder().fit(X)
+    for name in ("knots_", "numeric_features", "n_knots"):
+        del enc.__dict__[name]  # as unpickled from 1.1
+    assert enc.get_params()["numeric_features"] is None
+    np.testing.assert_array_equal(enc.transform(X).toarray(), [[1, 0, 1, 0], [0, 1, 0, 1]])

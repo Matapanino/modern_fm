@@ -31,11 +31,24 @@ def _check_2d(X):
     return X
 
 
+def _is_missing(value):
+    try:
+        return value is None or bool(value != value)
+    except TypeError:  # pandas.NA is neither true nor false
+        return True
+
+
 def _missing(x):
-    """None and NaN among Python objects. They have no order relative to strings."""
+    """None, NaN and pandas.NA in an object column. They have no order relative to
+    strings."""
     if x.dtype != object:
         return np.zeros(len(x), dtype=bool)
-    return np.array([v is None or v != v for v in x], dtype=bool)
+    return np.array([_is_missing(value) for value in x], dtype=bool)
+
+
+def _numbers(x):
+    """A numeric column as float64, with NaN for missing objects."""
+    return np.where(_missing(x), np.nan, x).astype(np.float64)
 
 
 def _categories(x):
@@ -59,16 +72,26 @@ def _lookup(x, cats):
 
 
 def _knots(x, n_knots):
-    """Distinct quantiles of the finite values of one column."""
-    x = x.astype(np.float64)
+    """`n_knots` distinct quantiles of the finite values of one column (or all of its
+    values, if fewer). Where a frequent value takes several quantiles, the other values
+    fill up the rest."""
+    x = _numbers(x)
     x = x[np.isfinite(x)]
-    return np.unique(np.quantile(x, np.linspace(0, 1, n_knots))) if len(x) else x
+    if len(x) == 0:
+        return x
+    knots, values = np.unique(np.quantile(x, np.linspace(0, 1, n_knots))), np.unique(x)
+    free = min(n_knots, len(values)) - len(knots)
+    if free > 0:
+        others = np.setdiff1d(values, knots)
+        at = (np.arange(free) + 0.5) / free
+        knots = np.union1d(knots, np.quantile(others, at, method="nearest"))
+    return knots
 
 
 def _interpolate(x, knots):
     """(rows, columns, weights) of one numeric column: column 0 marks a missing value,
     column 1 + i is knot i."""
-    x = x.astype(np.float64)
+    x = _numbers(x)
     missing = np.isnan(x)
     gaps, known = np.nonzero(missing)[0], np.nonzero(~missing)[0]
     if len(knots) == 0:  # no value was known in `fit`
@@ -102,16 +125,20 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
         outer knots counts as the nearest one.
     n_knots : int, default 16
         Number of knots per numeric column, at evenly spaced quantiles of the training
-        values. Columns with few distinct values get fewer.
+        values. A column with fewer distinct values gets one knot for each.
 
     Learned attributes
     ------------------
     categories_ : list, the sorted categories of each input column (None if numeric). In
-        an object column, missing values (None or NaN) are one category, the last.
+        an object column, missing values (None, NaN or pandas.NA) are one
+        category, the last.
     knots_ : list, the sorted knots of each input column (None if categorical).
     field_ids_ : (n_features_out_,) int64, source column of each output column.
     n_features_in_, n_features_out_, n_fields_ : ints.
     """
+
+    # For encoders pickled before these existed.
+    numeric_features, n_knots = None, 16
 
     def __init__(self, handle_unknown="ignore", numeric_features=None, n_knots=16):
         self.handle_unknown = handle_unknown
@@ -163,10 +190,11 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
                 f"{self.n_features_in_}"
             )
         n_rows = X.shape[0]
+        knots = getattr(self, "knots_", None) or [None] * self.n_features_in_
         rows, cols, data = [], [], []
         for c in range(self.n_features_in_):
-            if self.knots_[c] is not None:
-                r, col, weight = _interpolate(X[:, c], self.knots_[c])
+            if knots[c] is not None:
+                r, col, weight = _interpolate(X[:, c], knots[c])
                 rows.append(r)
                 cols.append(self.offsets_[c] + col)
                 data.append(weight)

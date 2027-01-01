@@ -68,6 +68,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
     target and prediction head.
     """
 
+    average = standardize_target = False  # for models pickled before these existed
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.sparse = True

@@ -209,6 +209,8 @@ def _check_n_top(n_top):
 
 
 class _FMBase(BaseEstimator, ModelIOMixin):
+    average = standardize_target = False  # for models pickled before these existed
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.sparse = True

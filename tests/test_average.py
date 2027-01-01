@@ -10,8 +10,7 @@ from modern_fm import (
     FwFMClassifier,
     FwFMRegressor,
 )
-from modern_fm.losses import logistic_loss
-from sklearn.base import clone
+from modern_fm.losses import logistic_loss, softmax_loss, squared_loss
 
 CASES = [
     (FMClassifier, 2), (FMClassifier, 3), (FMRegressor, 0), (FFMClassifier, 2),
@@ -21,10 +20,10 @@ CASES = [
 EPOCHS = 4
 
 
-def _data(n_classes, n=120, seed=0):
+def _data(n_classes, n=120, seed=0, noise=0.0):
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 6))
-    s = X[:, 0] * X[:, 3] + 0.5 * X[:, 1]
+    s = X[:, 0] * X[:, 3] + 0.5 * X[:, 1] + noise * rng.normal(size=n)
     return X, s if n_classes == 0 else np.digitize(s, np.quantile(s, [0.5, 0.8][: n_classes - 1]))
 
 
@@ -54,25 +53,34 @@ def test_mean_of_the_epochs(cls, n_classes, optimizer):
         np.testing.assert_allclose(g, e, rtol=1e-9, atol=1e-12)
 
 
+def _loss(cls, n_classes, X, y, params):
+    """Validation loss of hand-made parameters."""
+    probe = _fit(cls, *_data(n_classes), max_iter=1)
+    for name, value in zip(("w0_", "w_", "V_", "r_"), params):
+        setattr(probe, name, value if value.ndim else float(value))
+    if n_classes == 0:
+        return squared_loss(y, probe.predict(X))
+    return (logistic_loss if n_classes == 2 else softmax_loss)(y, probe.decision_function(X))
+
+
 @pytest.mark.parametrize("cls,n_classes", CASES)
 def test_early_stopping_evaluates_and_restores_the_mean(cls, n_classes):
-    X, y = _data(n_classes)
-    Xv, yv = _data(n_classes, seed=1)
-    val = {"eval_set": (Xv, yv)}
-    model = _fit(cls, X, y, max_iter=EPOCHS, average=True, patience=EPOCHS, fit_kw=val)
-    means = [_expected(cls, X, y, e) for e in range(1, EPOCHS + 1)]
-    gaps = [max(np.abs(g - m).max() for g, m in zip(_params(model), ms)) for ms in means]
-    assert min(gaps) < 1e-9
-    if n_classes == 2:  # and it is the epoch whose mean has the least validation loss
-        losses = []
-        for ms in means:
-            probe = clone(model).set_params(max_iter=1)
-            probe.__dict__.update(model.__dict__)
-            probe.w0_, probe.w_, probe.V_ = float(ms[0]), ms[1], ms[2]
-            if len(ms) > 3:
-                probe.r_ = ms[3]
-            losses.append(logistic_loss(yv, probe.decision_function(Xv)))
-        assert np.argmin(gaps) == np.argmin(losses)
+    X, y = _data(n_classes, n=40, noise=2.0)  # overfits after a few epochs
+    Xv, yv = _data(n_classes, seed=1, noise=2.0)
+    kw = dict(learning_rate=0.3)
+    epochs, patience = 30, 2
+    model = _fit(
+        cls, X, y, max_iter=epochs, average=True, patience=patience,
+        fit_kw={"eval_set": (Xv, yv)}, **kw,
+    )
+    means = [_expected(cls, X, y, e, **kw) for e in range(1, epochs + 1)]
+    losses = [_loss(cls, n_classes, Xv, yv, p) for p in means]
+    best = 0
+    while min(losses[best + 1 : best + 1 + patience], default=np.inf) < losses[best]:
+        best += 1 + int(losses[best + 1] >= losses[best])
+    assert model.n_iter_ == best + 1 + patience < epochs
+    for got, mean in zip(_params(model), means[best]):
+        np.testing.assert_allclose(got, mean, rtol=1e-9, atol=1e-12)
 
 
 @pytest.mark.parametrize("cls,n_classes", CASES)

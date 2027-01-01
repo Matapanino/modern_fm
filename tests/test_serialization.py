@@ -13,6 +13,7 @@ from modern_fm import (
     FwFMRegressor,
     NotFittedError,
 )
+from sklearn.base import clone
 
 ESTIMATORS = [
     FMClassifier, FMRegressor, FFMClassifier, FFMRegressor, FwFMClassifier, FwFMRegressor,
@@ -90,3 +91,15 @@ def test_save_model_carries_format_version(tmp_path):
     with open(path, "rb") as f:
         state = pickle.load(f)
     assert state["format_version"] == 1
+
+
+@pytest.mark.parametrize("cls", ESTIMATORS)
+def test_estimator_pickled_by_an_older_version(cls):
+    """Parameters that 1.1 did not have take their defaults."""
+    model, X = _fit(cls)
+    expected = model.predict(X)
+    for name in ("average", "standardize_target"):
+        model.__dict__.pop(name, None)
+    np.testing.assert_array_equal(model.predict(X), expected)
+    assert model.get_params()["average"] is False
+    clone(model)
