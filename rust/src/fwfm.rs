@@ -3,10 +3,10 @@
 //! y_hat = w0 + sum_i w_i x_i + sum_{i<j} r_{f_i f_j} <v_i, v_j> x_i x_j
 //!
 //! `v` is FM-shaped row-major (n_features, k); `r` is row-major
-//! (n_fields, n_fields) with only the upper triangle (incl. diagonal) read via
-//! (min(f_i,f_j), max(f_i,f_j)). O(z^2 k) per row via the explicit pair loop
-//! (a ascending, b ascending) — the same operation order as the NumPy
-//! reference; no FM-style factorization.
+//! (n_fields, n_fields) with only the upper triangle (incl. diagonal) read. The
+//! nonzeros of a row are first summed per field, `S_a = sum_{i in a} v_i x_i`, which
+//! turns the pairs of nonzeros into pairs of fields: O(z k + m^2 k) for a row of z
+//! nonzeros in m fields.
 
 use std::ops::Range;
 
@@ -15,48 +15,191 @@ use crate::optimizer::{
     block_len, kernel, step_blocks, AdamStateMut, FtrlStateMut, GroupStateMut, Hyper, Loss,
     McGroupState, McState, Optimizer,
 };
-use crate::train::{dot, fit_batches, split_off, Family, ParamsMut, RowLoss, Target};
+use crate::train::{
+    add_factors, dot, fit_batches, split_off, Family, ParamsMut, RowLoss, Target,
+};
 
-#[inline(always)]
-fn pair_slot(fa: usize, fb: usize, n_fields: usize) -> usize {
-    let (pa, pb) = if fa <= fb { (fa, fb) } else { (fb, fa) };
-    pa * n_fields + pb
+/// One row's nonzeros grouped by field. For each of the `m` fields, `score` fills
+/// `kept` with `S_a` (m * k values), with `sum_{b != a} r_ab S_b` (m * k) and with the
+/// sum of `<v_i, v_j> x_i x_j` over the pairs inside the field (m).
+struct FieldRow {
+    idx: Vec<usize>,
+    fields: Vec<usize>,   // the distinct fields, ascending
+    counts: Vec<usize>,   // the nonzeros of each
+    slots: Vec<usize>,    // for each nonzero, the position of its field in `fields`
+    weights: Vec<f64>,    // scratch: one field's pair weights with the others
+    position: Vec<usize>, // scratch, n_fields: field -> position in `fields`
 }
 
-/// Score one row given its nonzero (index, value) pairs, passing each pair's
-/// `<v_i, v_j>` to `keep` in loop order.
+/// `out = sum_b weights[b] * sums[b]`, four at a time to spare stores to `out`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn fwfm_score_row(
-    indices: &[usize],
-    values: &[f64],
-    field_ids: &[i64],
-    w0: f64,
-    w: &[f64],
-    v: &[f64],
-    r: &[f64],
-    n_fields: usize,
-    k: usize,
-    mut keep: impl FnMut(f64),
-) -> f64 {
-    let mut s = w0;
-    for (&i, &x) in indices.iter().zip(values) {
-        s += w[i] * x;
-    }
-    for a in 0..indices.len() {
-        let (i, xi) = (indices[a], values[a]);
-        let fi = field_ids[i] as usize;
-        let vi = &v[i * k..][..k];
-        for b in (a + 1)..indices.len() {
-            let (j, xj) = (indices[b], values[b]);
-            let fj = field_ids[j] as usize;
-            let vj = &v[j * k..][..k];
-            let product = dot(vi, vj);
-            keep(product);
-            s += r[pair_slot(fi, fj, n_fields)] * product * xi * xj;
+fn weighted_sum(out: &mut [f64], weights: &[f64], sums: &[f64]) {
+    let k = out.len();
+    out.fill(0.0);
+    let (w4, s4) = (weights.chunks_exact(4), sums.chunks_exact(4 * k));
+    for (w, s) in w4.remainder().iter().zip(s4.remainder().chunks_exact(k)) {
+        for f in 0..k {
+            out[f] += w * s[f];
         }
     }
-    s
+    for (w, s) in w4.zip(s4) {
+        let (a, s) = s.split_at(k);
+        let (b, s) = s.split_at(k);
+        let (c, d) = s.split_at(k);
+        for f in 0..k {
+            out[f] += w[0] * a[f] + w[1] * b[f] + w[2] * c[f] + w[3] * d[f];
+        }
+    }
+}
+
+impl FieldRow {
+    fn new(n_fields: usize) -> Self {
+        Self {
+            idx: Vec::new(),
+            fields: Vec::new(),
+            counts: Vec::new(),
+            slots: Vec::new(),
+            weights: Vec::new(),
+            position: vec![0; n_fields],
+        }
+    }
+
+    /// The most values that `score` keeps for a row of `z` nonzeros.
+    fn kept(z: usize, n_fields: usize, k: usize) -> usize {
+        z.min(n_fields) * (2 * k + 1)
+    }
+
+    /// Group the row with the nonzeros `self.idx`.
+    #[inline(always)]
+    fn group(&mut self, field_ids: &[i64]) {
+        self.fields.clear();
+        self.counts.clear();
+        self.slots.clear();
+        // Columns are usually laid out field by field.
+        for &i in &self.idx {
+            let field = field_ids[i] as usize;
+            match self.fields.last() {
+                Some(&last) if field < last => return self.group_unordered(field_ids),
+                Some(&last) if field == last => *self.counts.last_mut().unwrap() += 1,
+                _ => {
+                    self.fields.push(field);
+                    self.counts.push(1);
+                }
+            }
+            self.slots.push(self.fields.len() - 1);
+        }
+    }
+
+    fn group_unordered(&mut self, field_ids: &[i64]) {
+        self.fields.clear();
+        self.fields.extend(self.idx.iter().map(|&i| field_ids[i] as usize));
+        self.fields.sort_unstable();
+        self.fields.dedup();
+        for (a, &field) in self.fields.iter().enumerate() {
+            self.position[field] = a;
+        }
+        self.counts.clear();
+        self.counts.resize(self.fields.len(), 0);
+        self.slots.clear();
+        for &i in &self.idx {
+            let a = self.position[field_ids[i] as usize];
+            self.counts[a] += 1;
+            self.slots.push(a);
+        }
+    }
+
+    #[inline(always)]
+    fn load(&mut self, indices: &[i64], field_ids: &[i64]) {
+        self.idx.clear();
+        self.idx.extend(indices.iter().map(|&i| i as usize));
+        self.group(field_ids);
+    }
+
+    /// The score of the row. With `GRAD` unset, `kept` is only scratch.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn score<const GRAD: bool>(
+        &mut self,
+        values: &[f64],
+        w0: f64,
+        w: &[f64],
+        v: &[f64],
+        r: &[f64],
+        k: usize,
+        kept: &mut [f64],
+    ) -> f64 {
+        let (m, n_fields) = (self.fields.len(), self.position.len());
+        let (sums, kept) = kept.split_at_mut(m * k);
+        let (others, kept) = kept.split_at_mut(m * k);
+        let inside = &mut kept[..m];
+        sums.fill(0.0);
+        inside.fill(0.0);
+        let mut s = w0;
+        for ((&i, &x), &a) in self.idx.iter().zip(values).zip(&self.slots) {
+            s += w[i] * x;
+            let mut sq = [0.0; 4];
+            add_factors(&mut sums[a * k..][..k], &v[i * k..][..k], x, &mut sq);
+            inside[a] -= sq.iter().sum::<f64>();
+        }
+        let mut pairs = 0.0;
+        self.weights.clear();
+        self.weights.resize(m, 0.0);
+        for (a, &field) in self.fields.iter().enumerate() {
+            let row = &r[field * n_fields..][..n_fields];
+            let sum = &sums[a * k..][..k];
+            if GRAD {
+                // Every pair counts twice here, once for each of its fields.
+                let (before, after) = self.weights.split_at_mut(a);
+                for (weight, &other) in before.iter_mut().zip(&self.fields) {
+                    *weight = r[other * n_fields + field];
+                }
+                after[0] = 0.0;
+                for (weight, &other) in after[1..].iter_mut().zip(&self.fields[a + 1..]) {
+                    *weight = row[other];
+                }
+                let others = &mut others[a * k..][..k];
+                weighted_sum(others, &self.weights, sums);
+                pairs += 0.5 * dot(sum, others);
+            } else {
+                for (b, &other) in self.fields.iter().enumerate().skip(a + 1) {
+                    pairs += row[other] * dot(sum, &sums[b * k..][..k]);
+                }
+            }
+            if self.counts[a] > 1 {
+                inside[a] = 0.5 * (dot(sum, sum) + inside[a]);
+                s += row[field] * inside[a];
+            }
+        }
+        s + pairs
+    }
+
+    /// Add `c * (d score / d v_i) / x` to `out`, for the nonzero `i` with value `x` in
+    /// the field at position `a`, reading what `score` kept.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn add_factor_grad(
+        &self,
+        out: &mut [f64],
+        c: f64,
+        a: usize,
+        x: f64,
+        vi: &[f64],
+        r: &[f64],
+        kept: &[f64],
+    ) {
+        let (m, k) = (self.fields.len(), out.len());
+        let others = &kept[(m + a) * k..][..k];
+        for f in 0..k {
+            out[f] += c * others[f];
+        }
+        if self.counts[a] > 1 {
+            let sum = &kept[a * k..][..k];
+            let c = c * r[self.fields[a] * (self.position.len() + 1)];
+            for f in 0..k {
+                out[f] += c * (sum[f] - x * vi[f]);
+            }
+        }
+    }
 }
 
 kernel! {
@@ -65,12 +208,19 @@ kernel! {
         v: &[f64], r: &[f64], n_fields: usize, k: usize,
     ) {
         let k = block_len::<K>(k);
-        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        let (mut row, mut val, mut kept) = (FieldRow::new(n_fields), Vec::new(), Vec::new());
         for (p, out) in out.iter_mut().enumerate() {
-            let values = rows.read(start + p, &mut idx, &mut val);
-            *out = fwfm_score_row(&idx, values, field_ids, w0, w, v, r, n_fields, k, |_| {});
+            let values = rows.read(start + p, &mut row.idx, &mut val);
+            row.group(field_ids);
+            kept.resize(FieldRow::kept(values.len(), n_fields, k), 0.0);
+            *out = row.score::<false>(values, w0, w, v, r, k, &mut kept);
         }
     }
+}
+
+/// The work for a row of `z` nonzeros.
+fn row_cost(z: usize, n_fields: usize, k: usize) -> usize {
+    (z + z.min(n_fields).pow(2)) * k
 }
 
 /// FwFM prediction for `n_rows` rows. The result does not depend on `n_jobs`.
@@ -87,7 +237,7 @@ pub fn predict(
     k: usize,
     n_jobs: usize,
 ) -> Vec<f64> {
-    rows.predict(n_rows, n_jobs, |z| z * z * k, |start, out| {
+    rows.predict(n_rows, n_jobs, |z| row_cost(z, n_fields, k), |start, out| {
         score_rows(rows, start, out, field_ids, w0, w, v, r, n_fields, k)
     })
 }
@@ -138,54 +288,45 @@ impl FwfmGradAccum {
     }
 
     /// Add one row's data-gradient (`g` = dL/ds, already weighted) for the covered
-    /// features, reading the frozen factors `v` of all features, the pair weights `r`
-    /// and the pair products `dots` from `fwfm_score_row`.
+    /// features, from the frozen factors `v` of all features, the pair weights `r` and
+    /// what `row.score` kept.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn add_row(
         &mut self,
-        idx: &[usize],
+        row: &FieldRow,
         values: &[f64],
-        field_ids: &[i64],
         g: f64,
         v: &[f64],
         r: &[f64],
-        dots: &[f64],
-        n_fields: usize,
         k: usize,
+        kept: &[f64],
     ) {
         if self.first {
             self.g_w0 += g;
-            let mut dots = dots.iter();
-            for (a, (&i, &xi)) in idx.iter().zip(values).enumerate() {
-                for (&j, &xj) in idx[a + 1..].iter().zip(&values[a + 1..]) {
-                    let slot = pair_slot(field_ids[i] as usize, field_ids[j] as usize, n_fields);
-                    self.add_pair(slot, g * xi * xj * dots.next().unwrap());
+            let (m, n_fields) = (row.fields.len(), row.position.len());
+            for (a, &field) in row.fields.iter().enumerate() {
+                let sum = &kept[a * k..][..k];
+                if row.counts[a] > 1 {
+                    self.add_pair(field * (n_fields + 1), g * kept[2 * m * k + a]);
+                }
+                for (b, &other) in row.fields.iter().enumerate().skip(a + 1) {
+                    self.add_pair(field * n_fields + other, g * dot(sum, &kept[b * k..][..k]));
                 }
             }
         }
-        for (a, (&i, &xi)) in idx.iter().zip(values).enumerate() {
+        for ((&i, &x), &a) in row.idx.iter().zip(values).zip(&row.slots) {
             if !self.features.contains(&i) {
                 continue;
             }
-            let (at, fi) = (i - self.features.start, field_ids[i] as usize);
+            let at = i - self.features.start;
             if !self.seen[at] {
                 self.seen[at] = true;
                 self.touched.push(at);
             }
-            self.gw[at] += g * xi;
+            self.gw[at] += g * x;
             let gv = &mut self.gv[at * k..][..k];
-            for (b, (&j, &xj)) in idx.iter().zip(values).enumerate() {
-                if a == b {
-                    continue;
-                }
-                // The same rounding for both ends of a pair.
-                let coef = if a < b { g * xi * xj } else { g * xj * xi };
-                let cr = coef * r[pair_slot(fi, field_ids[j] as usize, n_fields)];
-                for (g, x) in gv.iter_mut().zip(&v[j * k..][..k]) {
-                    *g += cr * x;
-                }
-            }
+            row.add_factor_grad(gv, g * x, a, x, &v[i * k..][..k], r, kept);
         }
     }
 
@@ -267,59 +408,50 @@ impl FwfmGradAccum {
 
 kernel! {
     /// Per-row training (batch_size = 1) of one model per class, for rows that list
-    /// no column twice: the same result as a one-row batch. The factor gradients are
-    /// local to the row, (nonzeros, k); `pairs` only collects the pair weights'.
+    /// no column twice: the same result as a one-row batch.
     fn fit_rows<K>[k](
         csr: &CsrView<'_>, row_orders: &[i64], loss: &RowLoss<'_>, field_ids: &[i64],
-        models: &mut [ParamsMut<'_>], pairs: &mut FwfmGradAccum, n_fields: usize, k: usize,
-        h: &Hyper,
+        models: &mut [ParamsMut<'_>], n_fields: usize, k: usize, h: &Hyper,
     ) {
         let k = block_len::<K>(k);
-        let mut s = vec![0.0; models.len()];
-        let (mut idx, mut fields): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-        let (mut grad, mut dots): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-        for &row in row_orders {
-            let (indices, values) = csr.row(row as usize);
-            let z = indices.len();
-            idx.clear();
-            idx.extend(indices.iter().map(|&i| i as usize));
-            fields.clear();
-            fields.extend(idx.iter().map(|&i| field_ids[i] as usize));
-            dots.clear();
-            for (s, p) in s.iter_mut().zip(models.iter()) {
-                *s = fwfm_score_row(
-                    &idx, values, field_ids, p.w0[0], p.w, p.v, p.r, n_fields, k,
-                    |dot| dots.push(dot),
-                );
+        let kept_len = FieldRow::kept(csr.max_nnz(), n_fields, k);
+        let (mut s, mut kept) = (vec![0.0; models.len()], vec![0.0; kept_len * models.len()]);
+        let (mut grad, mut grad_r) = (vec![0.0; k], Vec::new());
+        let mut row = FieldRow::new(n_fields);
+        for &at in row_orders {
+            let (indices, values) = csr.row(at as usize);
+            row.load(indices, field_ids);
+            for (c, p) in models.iter().enumerate() {
+                let kept = &mut kept[c * kept_len..][..kept_len];
+                s[c] = row.score::<true>(values, p.w0[0], p.w, p.v, p.r, k, kept);
             }
-            loss.grad(row as usize, &mut s);
-            let mut dots = dots.iter();
-            for (&g, p) in s.iter().zip(models.iter_mut()) {
-                grad.clear();
-                grad.resize(z * k, 0.0);
-                for a in 0..z {
-                    let (head, tail) = grad.split_at_mut((a + 1) * k);
-                    let ga = &mut head[a * k..][..k];
-                    let va = &p.v[idx[a] * k..][..k];
-                    for b in (a + 1)..z {
-                        let slot = pair_slot(fields[a], fields[b], n_fields);
-                        let coef = g * values[a] * values[b];
-                        let cr = coef * p.r[slot];
-                        let gb = &mut tail[(b - a - 1) * k..][..k];
-                        let vb = &p.v[idx[b] * k..][..k];
-                        for t in 0..k {
-                            ga[t] += cr * vb[t];
-                            gb[t] += cr * va[t];
+            loss.grad(at as usize, &mut s);
+            let m = row.fields.len();
+            let gapless = m > 0 && row.fields[m - 1] - row.fields[0] == m - 1;
+            for (c, p) in models.iter_mut().enumerate() {
+                let (g, kept) = (s[c], &kept[c * kept_len..][..kept_len]);
+                p.step_w0(g, 1.0, h);
+                for ((&i, &x), &a) in row.idx.iter().zip(values).zip(&row.slots) {
+                    p.step_w(i, g * x, h);
+                    grad.fill(0.0);
+                    row.add_factor_grad(&mut grad, g * x, a, x, &p.v[i * k..][..k], p.r, kept);
+                    p.step_v(i * k, &grad, h);
+                }
+                for (a, &field) in row.fields.iter().enumerate() {
+                    let sum = &kept[a * k..][..k];
+                    if row.counts[a] > 1 {
+                        p.step_r(field * (n_fields + 1), &[g * kept[2 * m * k + a]], h);
+                    }
+                    grad_r.clear();
+                    grad_r.extend((a + 1..m).map(|b| g * dot(sum, &kept[b * k..][..k])));
+                    if gapless {
+                        p.step_r(field * (n_fields + 1) + 1, &grad_r, h);
+                    } else {
+                        for (&other, g) in row.fields[a + 1..].iter().zip(&grad_r) {
+                            p.step_r(field * n_fields + other, &[*g], h);
                         }
-                        pairs.add_pair(slot, coef * dots.next().unwrap());
                     }
                 }
-                p.step_w0(g, 1.0, h);
-                for a in 0..z {
-                    p.step_w(idx[a], g * values[a], h);
-                    p.step_v(idx[a] * k, &grad[a * k..][..k], h);
-                }
-                pairs.apply_pairs(p.r, &mut p.r_st, 1.0, h);
             }
         }
     }
@@ -370,15 +502,14 @@ pub fn fit_csr(
     (p.r, p.r_st) = (r, rst);
     let models = std::slice::from_mut(&mut p);
     if batch_size == 1 && csr.rows_are_unique(n) {
-        let mut pairs = FwfmGradAccum::for_range(0..0, true, n_fields, k);
-        return fit_rows(csr, row_orders, &loss, field_ids, models, &mut pairs, n_fields, k, &h);
+        return fit_rows(csr, row_orders, &loss, field_ids, models, n_fields, k, &h);
     }
     let fwfm = FwFm { field_ids, n_fields, k, z_max: csr.max_nnz() };
-    let row_cost = csr.mean_nnz().pow(2) * k;
+    let row_cost = row_cost(csr.mean_nnz(), n_fields, k);
     fit_batches(&fwfm, csr, &loss, models, &h, row_cost, n_rows, batch_size, n_jobs, row_orders);
 }
 
-/// The FwFM in the mini-batch loop. `kept` holds the `<v_i, v_j>` of a row's pairs.
+/// The FwFM in the mini-batch loop. `kept` is that of `FieldRow`.
 struct FwFm<'a> {
     field_ids: &'a [i64],
     n_fields: usize,
@@ -389,23 +520,19 @@ struct FwFm<'a> {
 kernel! {
     fn score_block<K>[k](
         csr: &CsrView<'_>, rows: &[i64], loss: &RowLoss<'_>, field_ids: &[i64], n_fields: usize,
-        models: &[ParamsMut<'_>], g: &mut [f64], dots: &mut [f64], dots_len: usize, k: usize,
+        models: &[ParamsMut<'_>], g: &mut [f64], kept: &mut [f64], kept_len: usize, k: usize,
     ) {
         let (k, n_classes) = (block_len::<K>(k), models.len());
-        let mut idx: Vec<usize> = Vec::new();
-        for (b, &row) in rows.iter().enumerate() {
-            let (indices, values) = csr.row(row as usize);
-            idx.clear();
-            idx.extend(indices.iter().map(|&i| i as usize));
+        let mut row = FieldRow::new(n_fields);
+        for (b, &at) in rows.iter().enumerate() {
+            let (indices, values) = csr.row(at as usize);
+            row.load(indices, field_ids);
             let g = &mut g[b * n_classes..][..n_classes];
             for (c, p) in models.iter().enumerate() {
-                let mut dots = dots[(b * n_classes + c) * dots_len..][..dots_len].iter_mut();
-                g[c] = fwfm_score_row(
-                    &idx, values, field_ids, p.w0[0], p.w, p.v, p.r, n_fields, k,
-                    |dot| *dots.next().unwrap() = dot,
-                );
+                let kept = &mut kept[(b * n_classes + c) * kept_len..][..kept_len];
+                g[c] = row.score::<true>(values, p.w0[0], p.w, p.v, p.r, k, kept);
             }
-            loss.grad(row as usize, g);
+            loss.grad(at as usize, g);
         }
     }
 }
@@ -413,18 +540,16 @@ kernel! {
 kernel! {
     fn add_block<K>[k](
         csr: &CsrView<'_>, rows: &[i64], c: usize, n_classes: usize, field_ids: &[i64],
-        n_fields: usize, v: &[f64], r: &[f64], g: &[f64], dots: &[f64], dots_len: usize,
+        n_fields: usize, v: &[f64], r: &[f64], g: &[f64], kept: &[f64], kept_len: usize,
         acc: &mut FwfmGradAccum, k: usize,
     ) {
         let k = block_len::<K>(k);
-        let mut idx: Vec<usize> = Vec::new();
-        for (b, &row) in rows.iter().enumerate() {
-            let (indices, values) = csr.row(row as usize);
-            idx.clear();
-            idx.extend(indices.iter().map(|&i| i as usize));
+        let mut row = FieldRow::new(n_fields);
+        for (b, &at) in rows.iter().enumerate() {
+            let (indices, values) = csr.row(at as usize);
+            row.load(indices, field_ids);
             let at = b * n_classes + c;
-            let dots = &dots[at * dots_len..][..dots_len];
-            acc.add_row(&idx, values, field_ids, g[at], v, r, dots, n_fields, k);
+            acc.add_row(&row, values, g[at], v, r, k, &kept[at * kept_len..][..kept_len]);
         }
     }
 }
@@ -437,7 +562,7 @@ impl Family for FwFm<'_> {
     }
 
     fn kept(&self) -> usize {
-        self.z_max * self.z_max.saturating_sub(1) / 2
+        FieldRow::kept(self.z_max, self.n_fields, self.k)
     }
 
     fn score(
@@ -509,11 +634,10 @@ pub fn fit_multiclass_csr(
         (p.r, p.r_st) = (split_off(&mut r, rc), r_st.split_off(rc));
     }
     if batch_size == 1 && csr.rows_are_unique(n) {
-        let (models, mut pairs) = (&mut models, FwfmGradAccum::for_range(0..0, true, n_fields, k));
-        return fit_rows(csr, row_orders, &loss, field_ids, models, &mut pairs, n_fields, k, &h);
+        return fit_rows(csr, row_orders, &loss, field_ids, &mut models, n_fields, k, &h);
     }
     let fwfm = FwFm { field_ids, n_fields, k, z_max: csr.max_nnz() };
-    let row_cost = csr.mean_nnz().pow(2) * k;
+    let row_cost = row_cost(csr.mean_nnz(), n_fields, k);
     fit_batches(
         &fwfm, csr, &loss, &mut models, &h, row_cost, n_rows, batch_size, n_jobs, row_orders,
     );

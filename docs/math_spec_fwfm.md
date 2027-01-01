@@ -33,14 +33,21 @@ implementations initialize `R` to ones, so a freshly initialized FwFM predicts
 identically to a freshly initialized FM with the same `V` (the "collapse"
 property, pinned by tests).
 
-## Computation order (shared bit-for-bit by reference and Rust)
+## Computation order
 
-The pairwise term is computed as an explicit O(z²k) double loop over the row's
-nonzeros in CSR column order (`a` ascending, then `b > a` ascending), exactly
-like the FFM kernel — no FM-style O(zk) factorization is used, so that the
-floating-point operation order is identical between the NumPy reference and
-the Rust kernel. (A per-field cache factorization exists for FwFM but is a
-post-1.0 optimization; introducing it requires changing this spec first.)
+The NumPy reference computes the pairwise term as an explicit O(z²k) double loop
+over the row's nonzeros (`a` ascending, then `b > a` ascending). The Rust kernel
+first sums the nonzeros of each field, `S_a = sum_{i: f_i = a} v_i x_i`, and then goes
+over pairs of fields:
+
+```
+pairwise = sum_{a<b} r_ab <S_a, S_b>
+         + sum_a r_aa * (|S_a|^2 - sum_{i: f_i = a} |v_i x_i|^2) / 2
+```
+
+This costs O(zk + m²k) for a row with nonzeros in `m` fields. It is the same number
+in exact arithmetic; the two differ by rounding only, and the parity tests compare
+them with a tolerance of 1e-9. The CUDA kernels go over pairs of nonzeros.
 
 ## Gradients
 
@@ -55,12 +62,16 @@ ds/dr_{ab}    = sum over row pairs (i<j) with {f_i, f_j} = {a, b} of
                 <v_i, v_j> x_i x_j
 ```
 
+In terms of the field sums, `ds/dv_i = x_i * (sum_{b != f_i} r_{f_i b} S_b +
+r_{f_i f_i} (S_{f_i} - v_i x_i))` and `ds/dr_{ab} = <S_a, S_b>` for `a != b`.
+
 Gradient accumulation over a mini-batch follows the FM/FFM contract
 (docs/optimization_spec.md): per-row data-gradients are computed from the
 frozen batch-start parameters via the same `a` ascending / `b` ascending pair
 loop (each pair `(i, j)` adds `g * r_{f_i f_j} * x_i x_j * v_j` to `gV[i]` and
 symmetrically to `gV[j]`, and `g * <v_i, v_j> x_i x_j` to `gR[min,max]`),
 averaged over the batch, and applied once per touched coordinate.
+The Rust kernel adds the same per-row gradients, written with the field sums.
 
 ## Updates
 

@@ -17,7 +17,9 @@ All notable changes to `modern_fm` are documented here. This project adheres to
 - Add `FwFMRegressor`.
 - `CategoricalEncoder` accepts missing values in object columns.
 - Train faster on the CPU. Per-row training (`batch_size=1`) takes about a third of
-  the time for FM and FFM and about three quarters for FwFM; mini-batches gain too.
+  the time for FM and FFM and less than half for FwFM; mini-batches gain too. FwFM now
+  sums each field first, so its cost grows with the number of fields in a row and no
+  longer with the square of its nonzeros.
 - `n_jobs` no longer changes the result, not even in the last bits. It now also
   applies to multiclass models, to FwFM and to prediction. Small batches stay on one
   thread instead of getting slower, and the gradient buffers exist once instead of

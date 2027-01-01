@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 
-use rayon::prelude::*;
 
 use crate::data::CsrView;
 use crate::optimizer::{
@@ -96,6 +95,12 @@ impl<'a> ParamsMut<'a> {
     #[inline(always)]
     pub fn step_w(&mut self, i: usize, g: f64, h: &Hyper) {
         step_block(self.w, i, &[g], 1.0, h.l1_linear, h.l2_linear, &mut self.w_st, h.lr, h.opt);
+    }
+
+    /// Step FwFM's pair weights from `base` on.
+    #[inline(always)]
+    pub fn step_r(&mut self, base: usize, g: &[f64], h: &Hyper) {
+        step_block(self.r, base, g, 1.0, h.l1_factors, h.l2_factors, &mut self.r_st, h.lr, h.opt);
     }
 
     /// Step the factors from `base` on.
@@ -215,6 +220,29 @@ const MIN_TRAIN_WORK: usize = 1 << 17;
 /// Chunks of rows per thread, more than one because cores differ in speed.
 pub const CHUNKS_PER_THREAD: usize = 4;
 
+/// Run `f` on every item, at most `threads` of them at a time. A thread that is done
+/// with one takes the next.
+pub fn share<T: Send>(
+    threads: usize,
+    items: impl Iterator<Item = T> + Send,
+    f: impl Fn(T) + Sync,
+) {
+    let items = std::sync::Mutex::new(items);
+    let work = || loop {
+        let item = items.lock().unwrap().next();
+        match item {
+            Some(item) => f(item),
+            None => break,
+        }
+    };
+    rayon::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(|_| work());
+        }
+        work();
+    });
+}
+
 /// Rows per thread that are scored before their gradients are added up; bounds the
 /// per-row buffers for large batches.
 const BLOCK: usize = 1024;
@@ -293,12 +321,19 @@ pub fn fit_batches<F: Family>(
                 continue;
             }
             let chunk = rows.len().div_ceil(CHUNKS_PER_THREAD * threads);
-            rows.par_chunks(chunk)
-                .zip(g.par_chunks_mut(chunk * n_classes))
-                .zip(par_chunks_or_empty(kept, chunk * kept_len, rows.len().div_ceil(chunk)))
-                .for_each(|((rows, g), kept)| family.score(csr, rows, loss, models, g, kept));
+            let mut rest = &mut *kept;
+            let kept_chunks = std::iter::repeat_with(move || {
+                let len = (chunk * kept_len).min(rest.len());
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                rest = tail;
+                head
+            });
+            let chunks = rows.chunks(chunk).zip(g.chunks_mut(chunk * n_classes)).zip(kept_chunks);
+            share(threads, chunks, |((rows, g), kept)| {
+                family.score(csr, rows, loss, models, g, kept);
+            });
             let (g, kept) = (&*g, &*kept);
-            parts.par_chunks_mut(group).for_each(|parts| {
+            share(threads, parts.chunks_mut(group), |parts| {
                 for (c, acc) in parts {
                     family.add(csr, rows, *c, n_classes, &models[*c], g, kept, acc);
                 }
@@ -313,27 +348,9 @@ pub fn fit_batches<F: Family>(
         if threads == 1 {
             steps.iter_mut().for_each(apply);
         } else {
-            steps.par_chunks_mut(group).for_each(|steps| steps.iter_mut().for_each(apply));
+            share(threads, steps.chunks_mut(group), |steps| steps.iter_mut().for_each(apply));
         }
     }
-}
-
-/// `n` chunks of `len` values each (the last may be shorter), also for `len == 0`.
-fn par_chunks_or_empty(
-    buf: &mut [f64],
-    len: usize,
-    n: usize,
-) -> rayon::vec::IntoIter<&mut [f64]> {
-    let mut rest = buf;
-    let chunks: Vec<&mut [f64]> = (0..n)
-        .map(|_| {
-            let at = len.min(rest.len());
-            let (head, tail) = std::mem::take(&mut rest).split_at_mut(at);
-            rest = tail;
-            head
-        })
-        .collect();
-    chunks.into_par_iter()
 }
 
 /// Cut the features into at most `n_parts` ranges with about equally many nonzeros.
@@ -355,4 +372,25 @@ fn feature_ranges(csr: &CsrView, n_features: usize, n_parts: usize) -> Vec<Range
     }
     ranges.push(start..n_features);
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn share_runs_every_item_on_at_most_the_given_threads() {
+        for threads in [1, 2, 3] {
+            let (now, most, sum) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            share(threads, 0..40, |i| {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                sum.fetch_add(i, Ordering::SeqCst);
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+            assert!(most.into_inner() <= threads);
+            assert_eq!(sum.into_inner(), 780);
+        }
+    }
 }

@@ -3,9 +3,8 @@
 //! Pure Rust (no pyo3 types) so the math kernels stay unit-testable;
 //! errors are `String`s mapped to Python exceptions in `lib.rs`.
 
-use rayon::prelude::*;
 
-use crate::train::{threads_for, CHUNKS_PER_THREAD};
+use crate::train::{share, threads_for, CHUNKS_PER_THREAD};
 
 /// Borrowed view over a CSR matrix (scipy `indptr`/`indices`/`data` triple).
 pub struct CsrView<'a> {
@@ -140,7 +139,7 @@ impl Rows<'_> {
             score(0, &mut out);
         } else {
             let len = n_rows.div_ceil(CHUNKS_PER_THREAD * threads);
-            out.par_chunks_mut(len).enumerate().for_each(|(c, part)| score(c * len, part));
+            share(threads, out.chunks_mut(len).enumerate(), |(c, part)| score(c * len, part));
         }
         out
     }

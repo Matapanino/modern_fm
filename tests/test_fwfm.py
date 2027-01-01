@@ -313,3 +313,25 @@ def test_default_field_ids_per_column(rng):
     m = FwFMClassifier(n_factors=4, max_iter=5, random_state=0).fit(X, y)
     assert m.n_fields_ == X.shape[1]
     np.testing.assert_array_equal(m.field_ids_, np.arange(X.shape[1]))
+
+
+@pytest.mark.parametrize("k", [1, 4, 5, 8, 16])
+@pytest.mark.parametrize("batch_size", [1, 7])
+def test_field_sums_match_pairs_of_nonzeros(k, batch_size):
+    """Rows with several nonzeros per field, unused fields and unordered field ids."""
+    r = np.random.default_rng(k)
+    X = random_sparse_dense_X(r, 30, 24, density=0.5)
+    X[3] = 0.0
+    y = r.integers(0, 2, size=30).astype(float)
+    for field_ids in (np.repeat([0, 2, 3, 7], 6), r.choice([1, 4, 5, 8], size=24)):
+        params = init_fwfm_params(r, 24, 9, k, 0.2)
+        kw = dict(loss="logistic", optimizer="adagrad", learning_rate=0.1, l2_linear=1e-3,
+                  l2_factors=1e-2, row_orders=make_row_orders(r, 30, 3), batch_size=batch_size)
+        got = _backend.fwfm_fit(sp.csr_matrix(X), y, field_ids, params, **kw)
+        want = fwfm_fit_reference(sp.csr_matrix(X), y, field_ids, params, **kw)
+        for a, b in zip(got, want):
+            np.testing.assert_allclose(a, b, rtol=RTOL, atol=ATOL)
+        np.testing.assert_allclose(
+            _backend.fwfm_predict(X, field_ids, *got),
+            fwfm_predict_naive(X, field_ids, *want), rtol=RTOL, atol=ATOL,
+        )
