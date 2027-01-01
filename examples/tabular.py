@@ -32,7 +32,6 @@ y = (price - mean) / scale
 
 model = FwFMRegressor(
     average=True,  # keep the mean of the per-epoch parameters
-    l2_factors=1e-3,
     max_iter=100,
     random_state=0,
 )

@@ -84,7 +84,7 @@ learns a curve per column, and products of curves:
 from modern_fm import CategoricalEncoder, FwFMClassifier
 
 encoder = CategoricalEncoder(numeric_features=[0, 1]).fit(X_train)  # columns 0 and 1
-model = FwFMClassifier(n_factors=8, average=True, l2_factors=1e-3, random_state=42)
+model = FwFMClassifier(n_factors=8, average=True, random_state=42)
 model.fit(
     encoder.transform(X_train), y_train, field_ids=encoder.field_ids_,
     eval_set=(encoder.transform(X_valid), y_valid),
