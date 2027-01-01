@@ -47,7 +47,9 @@ pairwise = sum_{a<b} r_ab <S_a, S_b>
 
 This costs O(zk + m²k) for a row with nonzeros in `m` fields. It is the same number
 in exact arithmetic; the two differ by rounding only, and the parity tests compare
-them with a tolerance of 1e-9. The CUDA kernels go over pairs of nonzeros.
+them with a tolerance of 1e-9. Like the FM identity, the second sum loses digits when
+the values inside one field differ by many orders of magnitude. The CUDA kernels go
+over pairs of nonzeros.
 
 ## Gradients
 
