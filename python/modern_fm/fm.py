@@ -3,9 +3,8 @@
 Binary classification (logistic loss), multiclass classification (softmax loss),
 and regression (squared loss), trained through `_backend` (Rust when built, NumPy
 reference otherwise). Configurable `batch_size` (mini-batch gradient averaging;
-batch_size=1 is per-row SGD) and `n_jobs` rayon row-parallelism (binary/regression;
-multiclass is serial in v0.2). Supports class_weight, sample_weight,
-label_smoothing, early stopping/eval_set, and save/load. Training always runs in
+batch_size=1 is per-row SGD) and `n_jobs` threads per mini-batch. Supports
+class_weight, sample_weight, label_smoothing, early stopping/eval_set, and save/load. Training always runs in
 float64; learned attributes are stored in the requested `dtype`.
 
 Optimizers: SGD, AdaGrad, Adam ("adam", with beta_1/beta_2/epsilon), and
@@ -175,8 +174,7 @@ def _smooth(y01, label_smoothing):
 def _resolve_n_jobs(n_jobs):
     """Rust thread count: -1 -> all cores, otherwise a positive integer.
 
-    n_jobs=1 is the serial, bit-reproducible path; n_jobs>1 splits each batch
-    across threads (reproducible for a fixed thread count, see optimization_spec.md).
+    It does not change the result (optimization_spec.md, "Parallelism").
     """
     if n_jobs == -1:
         return os.cpu_count() or 1
@@ -343,7 +341,10 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             )
 
         def evaluate():
-            return metric(y_val, _backend.fm_predict_fast(X_val, work[0], work[1], work[2]))
+            scores = _backend.fm_predict_fast(
+                X_val, work[0], work[1], work[2], n_jobs=_resolve_n_jobs(self.n_jobs)
+            )
+            return metric(y_val, scores)
 
         def snapshot():
             state_copy = deepcopy(opt) if loss == "squared" else None
@@ -366,7 +367,10 @@ class _FMBase(BaseEstimator, ModelIOMixin):
     def _raw_scores(self, X):
         check_is_fitted(self)
         X = _validate_X(self, X, reset=False)
-        return _backend.fm_predict_fast(X, self.w0_, self.w_, self.V_, backend=self.backend)
+        return _backend.fm_predict_fast(
+            X, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
+        )
 
     def bi_interaction(self, X):
         """Bi-interaction pooled features from the fitted factors: the k-dim
@@ -412,6 +416,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             l1_linear=self.l1_linear, l1_factors=self.l1_factors, row_orders=row_orders,
             beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sample_weight,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
         if multiclass:
             w0, w, V = _backend.fm_fit_multiclass(
@@ -421,8 +426,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             self.w0_ = w0.astype(out_dtype)
         else:
             w0, w, V = _backend.fm_fit(
-                X, y, (w0, w, V), loss=loss, n_jobs=_resolve_n_jobs(self.n_jobs),
-                backend=self.backend, **common, **self._opt_state,
+                X, y, (w0, w, V), loss=loss, backend=self.backend, **common, **self._opt_state,
             )
             self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)
@@ -596,6 +600,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
             epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta,
             batch_size=self.batch_size,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
             sample_weight=sw,
             backend=self.backend,
             **opt,
@@ -659,6 +664,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
                 row_orders=row_orders[e : e + 1], label_smoothing=self.label_smoothing,
                 beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
                 ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sw_tr,
+                n_jobs=_resolve_n_jobs(self.n_jobs),
                 state=state, adam_state=adam_state, ftrl_state=ftrl_state,
                 backend=self.backend,
             )
@@ -666,7 +672,10 @@ class FMClassifier(ClassifierMixin, _FMBase):
         def evaluate():
             logits = np.column_stack(
                 [
-                    _backend.fm_predict_fast(X_val, float(work[0][c]), work[1][c], work[2][c])
+                    _backend.fm_predict_fast(
+                        X_val, float(work[0][c]), work[1][c], work[2][c],
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
+                    )
                     for c in range(n_classes)
                 ]
             )
@@ -694,12 +703,16 @@ class FMClassifier(ClassifierMixin, _FMBase):
             return np.column_stack(
                 [
                     _backend.fm_predict_fast(
-                        X, float(self.w0_[c]), self.w_[c], self.V_[c], backend=self.backend
+                        X, float(self.w0_[c]), self.w_[c], self.V_[c], backend=self.backend,
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(self.V_.shape[0])
                 ]
             )
-        return _backend.fm_predict_fast(X, self.w0_, self.w_, self.V_, backend=self.backend)
+        return _backend.fm_predict_fast(
+            X, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
+        )
 
     def predict_proba(self, X):
         scores = self.decision_function(X)

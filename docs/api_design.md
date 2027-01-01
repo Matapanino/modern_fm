@@ -127,9 +127,8 @@ model.predict_proba(X)
 
 The constructor, `fit(X, y, field_ids=…)`, binary/softmax dispatch,
 early stopping / `eval_set`, `partial_fit(classes=…, field_ids=…)` and
-`warm_start` all mirror `FFMClassifier`. Differences: training is serial in
-v0.5 (`n_jobs` is accepted but does not parallelize FwFM), and there is one
-extra learned attribute `r_` — `(n_fields, n_fields)` binary,
+`warm_start` all mirror `FFMClassifier`. Difference: there is one extra learned
+attribute `r_` — `(n_fields, n_fields)` binary,
 `(n_classes, n_fields, n_fields)` multiclass — regularized by
 `l2_factors` / `l1_factors`.
 
@@ -204,10 +203,9 @@ model.partial_fit(X, y, classes=None, field_ids=None, sample_weight=None)  # FFM
   `class_weight="balanced"` is not supported by `partial_fit` (it cannot be computed
   from a stream).
 - **Exactness contract.** N sequential `partial_fit` calls over consecutive chunks
-  equal one `partial_fit` over the concatenation, bit-for-bit, given `dtype="float64"`,
-  `n_jobs=1`, and `batch_size=1` (or chunk lengths that are multiples of
-  `batch_size`). `dtype="float32"` truncates parameters between calls and `n_jobs>1`
-  reorders float sums, so both relax bit-exactness.
+  equal one `partial_fit` over the concatenation, bit-for-bit, given `dtype="float64"`
+  and `batch_size=1` (or chunk lengths that are multiples of `batch_size`).
+  `dtype="float32"` truncates parameters between calls, which relaxes bit-exactness.
 - `n_iter_` accumulates the number of passes across calls.
 
 `warm_start=True` makes `fit` resume from the current `w0_`/`w_`/`V_` (and the

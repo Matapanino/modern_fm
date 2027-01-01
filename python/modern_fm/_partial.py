@@ -6,8 +6,8 @@ continuing the persistent optimizer state stored on the estimator as
 from ``check_is_fitted`` and ``save_model`` yet still pickles via ``__dict__``).
 N sequential ``partial_fit`` calls therefore equal one ``fit`` over the
 concatenated data under a matched schedule — exact for ``batch_size=1`` (or chunk
-lengths that are multiples of ``batch_size``) with ``n_jobs=1``. See
-docs/api_design.md and docs/roadmap.md.
+lengths that are multiples of ``batch_size``). See docs/api_design.md and
+docs/roadmap.md.
 """
 
 from __future__ import annotations

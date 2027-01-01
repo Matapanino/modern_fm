@@ -58,9 +58,8 @@ release where using it emits a `FutureWarning` naming the replacement, and
 
 - **Within one version**: identical results for identical inputs under a
   fixed `random_state` on the CPU backend (`backend="rust_cpu"`), per
-  machine and thread count (`n_jobs>1` fixes the reduction order per thread
-  count; `backend="cuda"` training is documented as nondeterministic
-  run-to-run).
+  machine and for any `n_jobs` (`backend="cuda"` training is documented as
+  nondeterministic run-to-run).
 - **Across versions**: bit-identical results are *not* guaranteed by SemVer.
   What is guaranteed: the fast paths stay parity-tested against the frozen
   NumPy reference implementations (`python/modern_fm/_reference*.py`), which

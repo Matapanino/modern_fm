@@ -52,8 +52,9 @@ def _prep_csr(X):
     )
 
 
-def fm_predict_fast(X, w0, w, V, backend="rust_cpu"):
-    """FM prediction (math_spec.md), Rust-accelerated when available.
+def fm_predict_fast(X, w0, w, V, backend="rust_cpu", n_jobs=1):
+    """FM prediction (math_spec.md), Rust-accelerated when available. Up to `n_jobs`
+    threads share the rows, which does not change the result.
 
     `backend="cuda"` runs the CUDA CSR kernel (dense X is converted;
     transfer-inclusive, tolerance-based parity vs the CPU paths — see
@@ -76,12 +77,15 @@ def fm_predict_fast(X, w0, w, V, backend="rust_cpu"):
     V = _prep_dense(V)
     if sp.issparse(X):
         indptr, indices, data, n_features = _prep_csr(X)
-        return _rust.fm_predict_fast_csr(indptr, indices, data, n_features, float(w0), w, V)
-    return _rust.fm_predict_fast_dense(_prep_dense(X), float(w0), w, V)
+        return _rust.fm_predict_fast_csr(
+            indptr, indices, data, n_features, float(w0), w, V, n_jobs
+        )
+    return _rust.fm_predict_fast_dense(_prep_dense(X), float(w0), w, V, n_jobs)
 
 
-def ffm_predict(X, field_ids, w0, w, V, backend="rust_cpu"):
-    """FFM prediction (math_spec.md), Rust-accelerated when available.
+def ffm_predict(X, field_ids, w0, w, V, backend="rust_cpu", n_jobs=1):
+    """FFM prediction (math_spec.md), Rust-accelerated when available. `n_jobs` as in
+    `fm_predict_fast`.
 
     `backend="cuda"` runs the CUDA CSR kernel (dense X is converted;
     transfer-inclusive per call, context/module process-cached — see
@@ -109,9 +113,9 @@ def ffm_predict(X, field_ids, w0, w, V, backend="rust_cpu"):
     if sp.issparse(X):
         indptr, indices, data, n_features = _prep_csr(X)
         return _rust.ffm_predict_csr(
-            indptr, indices, data, n_features, field_ids, float(w0), w, V
+            indptr, indices, data, n_features, field_ids, float(w0), w, V, n_jobs
         )
-    return _rust.ffm_predict_dense(_prep_dense(X), field_ids, float(w0), w, V)
+    return _rust.ffm_predict_dense(_prep_dense(X), field_ids, float(w0), w, V, n_jobs)
 
 
 def _prep_fit(X, y, params, row_orders):
@@ -172,21 +176,19 @@ def _state_arrays(state):
 def fm_fit(
     X, y, params, *, loss, optimizer, learning_rate, l2_linear, l2_factors, row_orders,
     l1_linear=0.0, l1_factors=0.0, beta_1=0.9, beta_2=0.999, epsilon=1e-8, ftrl_beta=1.0,
-    batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None, ftrl_state=None,
-    backend="rust_cpu",
+    batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None,
+    ftrl_state=None, backend="rust_cpu",
 ):
     """Train an FM (docs/optimization_spec.md).
 
     `params` = (w0, w, V) initial values (unchanged); returns new float64
     (w0, w, V). `sample_weight` scales each row's gradient (None -> all ones).
     `batch_size` averages each batch's gradient (batch_size=1 is per-row).
-    `n_jobs` (>= 1) splits each batch across that many rayon threads; n_jobs=1
-    is the serial path matching the reference. `beta_1`/`beta_2`/`epsilon` apply
-    only when optimizer == "adam". `state` carries AdaGrad accumulators in/out
-    for epoch-by-epoch training (early stopping); `adam_state` / `ftrl_state`
-    do the same for the Adam moments / FTRL (z, n) state — all three round-trip
-    through the Rust kernel. The reference fallback is always serial (it is the
-    n_jobs=1 ground truth).
+    Up to `n_jobs` (>= 1) threads share a batch, which does not change the result.
+    `beta_1`/`beta_2`/`epsilon` apply only when optimizer == "adam". `state` carries
+    AdaGrad accumulators in/out for epoch-by-epoch training (early stopping);
+    `adam_state` / `ftrl_state` do the same for the Adam moments / FTRL (z, n) state — all three round-trip
+    through the Rust kernel. The reference fallback is always serial.
 
     `backend="cuda"` accumulates each batch's data-gradient on the GPU and
     keeps the optimizer flush (and all optimizer state) on the CPU
@@ -235,15 +237,16 @@ def fm_fit(
 def fm_fit_multiclass(
     X, y, params, *, optimizer, learning_rate, l2_linear, l2_factors, row_orders,
     label_smoothing=0.0, l1_linear=0.0, l1_factors=0.0, beta_1=0.9, beta_2=0.999, epsilon=1e-8,
-    ftrl_beta=1.0, batch_size=1, sample_weight=None, state=None, adam_state=None, ftrl_state=None,
-    backend="rust_cpu",
+    ftrl_beta=1.0, batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None,
+    ftrl_state=None, backend="rust_cpu",
 ):
     """Train a multiclass (softmax) FM (optimization_spec.md).
 
     `params` = (w0 (C,), w (C, n), V (C, n, k)) initial values (unchanged);
     `y` holds integer class indices in [0, C). Returns new float64 (w0, w, V).
-    `batch_size` averages each batch's gradient (batch_size=1 is per-row).
-    `beta_1`/`beta_2`/`epsilon` apply only when optimizer == "adam".
+    `batch_size` averages each batch's gradient (batch_size=1 is per-row). With
+    larger batches, up to `n_jobs` threads share a batch, which does not change the
+    result. `beta_1`/`beta_2`/`epsilon` apply only when optimizer == "adam".
     `state` (per-class AdaGrad accumulators) / `adam_state` / `ftrl_state`
     round-trip the optimizer state across epoch-driven early-stopping calls,
     through the Rust kernel when available.
@@ -284,7 +287,7 @@ def fm_fit_multiclass(
     _rust.fm_fit_multiclass_csr(
         indptr, indices, data, n_features, y, sw, w0, w, V,
         optimizer, learning_rate, l2_linear, l2_factors, label_smoothing,
-        beta_1, beta_2, epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+        beta_1, beta_2, epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
         state=st_t, adam_state=adam_t, ftrl_state=ftrl_t, use_cuda=backend == "cuda",
     )
     # all state arrays are mutated in place; write the prepped arrays back into
@@ -301,12 +304,11 @@ def fm_fit_multiclass(
 def ffm_fit(
     X, y, field_ids, params, *, loss, optimizer, learning_rate, l2_linear, l2_factors, row_orders,
     l1_linear=0.0, l1_factors=0.0, beta_1=0.9, beta_2=0.999, epsilon=1e-8, ftrl_beta=1.0,
-    batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None, ftrl_state=None,
-    backend="rust_cpu",
+    batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None,
+    ftrl_state=None, backend="rust_cpu",
 ):
     """Train an FFM (loss "logistic" or "squared"); see fm_fit. `batch_size` averages each
-    batch's gradient (batch_size=1 is per-row); `n_jobs` (>= 1) splits each batch
-    across that many rayon threads (n_jobs=1 matches the serial reference).
+    batch's gradient (batch_size=1 is per-row). `n_jobs` as in `fm_fit`.
     `state` / `adam_state` / `ftrl_state` round-trip the optimizer state across
     epoch-driven early-stopping calls through the Rust kernel, like fm_fit.
 
@@ -357,13 +359,13 @@ def ffm_fit(
 def ffm_fit_multiclass(
     X, y, field_ids, params, *, optimizer, learning_rate, l2_linear, l2_factors, row_orders,
     label_smoothing=0.0, l1_linear=0.0, l1_factors=0.0, beta_1=0.9, beta_2=0.999, epsilon=1e-8,
-    ftrl_beta=1.0, batch_size=1, sample_weight=None, state=None, adam_state=None, ftrl_state=None,
-    backend="rust_cpu",
+    ftrl_beta=1.0, batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None,
+    ftrl_state=None, backend="rust_cpu",
 ):
     """Train a multiclass (softmax) FFM (one FFM per class, coupled by softmax).
 
     `params` = (w0 (C,), w (C, n), V (C, n, n_fields, k)); `y` holds class indices
-    in [0, C). Serial (no n_jobs), like FM multiclass. `state` / `adam_state` /
+    in [0, C). `n_jobs` as in `fm_fit_multiclass`. `state` / `adam_state` /
     `ftrl_state` round-trip the per-class optimizer state across epoch-driven
     early-stopping calls through the Rust kernel (see fm_fit_multiclass), as
     does `backend="cuda"` (docs/gpu_backend_plan.md milestone 5; V stays
@@ -401,7 +403,7 @@ def ffm_fit_multiclass(
     _rust.ffm_fit_multiclass_csr(
         indptr, indices, data, n_features, y, sw, field_ids, w0, w, V,
         optimizer, learning_rate, l2_linear, l2_factors, label_smoothing,
-        beta_1, beta_2, epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+        beta_1, beta_2, epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
         state=st_t, adam_state=adam_t, ftrl_state=ftrl_t, use_cuda=backend == "cuda",
     )
     # all state arrays are mutated in place; write the prepped arrays back into
@@ -415,8 +417,9 @@ def ffm_fit_multiclass(
     return w0, w, V
 
 
-def fwfm_predict(X, field_ids, w0, w, V, r, backend="rust_cpu"):
-    """FwFM prediction (math_spec_fwfm.md), Rust-accelerated when available.
+def fwfm_predict(X, field_ids, w0, w, V, r, backend="rust_cpu", n_jobs=1):
+    """FwFM prediction (math_spec_fwfm.md), Rust-accelerated when available. `n_jobs`
+    as in `fm_predict_fast`.
 
     `backend="cuda"` runs the CUDA kernel (dense X converts to CSR first, the
     same nonzero set the CPU paths iterate); requires `has_cuda()` and never
@@ -443,9 +446,9 @@ def fwfm_predict(X, field_ids, w0, w, V, r, backend="rust_cpu"):
     if sp.issparse(X):
         indptr, indices, data, n_features = _prep_csr(X)
         return _rust.fwfm_predict_csr(
-            indptr, indices, data, n_features, field_ids, float(w0), w, V, r
+            indptr, indices, data, n_features, field_ids, float(w0), w, V, r, n_jobs
         )
-    return _rust.fwfm_predict_dense(_prep_dense(X), field_ids, float(w0), w, V, r)
+    return _rust.fwfm_predict_dense(_prep_dense(X), field_ids, float(w0), w, V, r, n_jobs)
 
 
 def _fwfm_acc_arrays(state, w, V, r):
@@ -460,11 +463,11 @@ def _fwfm_acc_arrays(state, w, V, r):
 def fwfm_fit(
     X, y, field_ids, params, *, loss, optimizer, learning_rate, l2_linear, l2_factors,
     row_orders, l1_linear=0.0, l1_factors=0.0, beta_1=0.9, beta_2=0.999, epsilon=1e-8,
-    ftrl_beta=1.0, batch_size=1, sample_weight=None, state=None, adam_state=None,
+    ftrl_beta=1.0, batch_size=1, n_jobs=1, sample_weight=None, state=None, adam_state=None,
     ftrl_state=None, backend="rust_cpu",
 ):
     """Train an FwFM (math_spec_fwfm.md); `params` = (w0, w, V, R), returns new
-    float64 copies. Serial (no n_jobs in v0.5). `state` = [acc_w0, acc_w,
+    float64 copies. `n_jobs` as in `fm_fit`. `state` = [acc_w0, acc_w,
     acc_V, acc_R]; `adam_state` / `ftrl_state` follow `new_adam_state_fwfm` /
     `new_ftrl_state_fwfm` and round-trip through the Rust kernel, like fm_fit.
 
@@ -500,7 +503,7 @@ def fwfm_fit(
     w0, acc_w0, adam_sc, ftrl_sc = _rust.fwfm_fit_csr(
         indptr, indices, data, n_features, y, sw, field_ids, w0, acc_w0, w, V, r,
         acc_w, acc_v, acc_r, loss, optimizer, learning_rate, l2_linear, l2_factors,
-        beta_1, beta_2, epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+        beta_1, beta_2, epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
         adam_state=adam_t, ftrl_state=ftrl_t, use_cuda=backend == "cuda",
     )
     if state is not None:
@@ -517,15 +520,15 @@ def fwfm_fit(
 def fwfm_fit_multiclass(
     X, y, field_ids, params, *, optimizer, learning_rate, l2_linear, l2_factors,
     row_orders, label_smoothing=0.0, l1_linear=0.0, l1_factors=0.0, beta_1=0.9,
-    beta_2=0.999, epsilon=1e-8, ftrl_beta=1.0, batch_size=1, sample_weight=None,
+    beta_2=0.999, epsilon=1e-8, ftrl_beta=1.0, batch_size=1, n_jobs=1, sample_weight=None,
     state=None, adam_state=None, ftrl_state=None, backend="rust_cpu",
 ):
     """Train a multiclass (softmax) FwFM (one FwFM per class, coupled by softmax).
 
     `params` = (w0 (C,), w (C, n), V (C, n, k), R (C, F, F)); `y` holds class
-    indices in [0, C). Serial. `state` / `adam_state` / `ftrl_state` round-trip
-    the per-class optimizer state through the Rust kernel (see fm_fit_multiclass),
-    as does `backend="cuda"` (docs/gpu_backend_plan.md milestone 6).
+    indices in [0, C). `n_jobs` as in `fm_fit_multiclass`. `state` / `adam_state` /
+    `ftrl_state` round-trip the per-class optimizer state through the Rust kernel
+    (see fm_fit_multiclass), as does `backend="cuda"` (docs/gpu_backend_plan.md milestone 6).
     """
     if backend == "cuda" and not has_cuda():
         raise RuntimeError(
@@ -560,7 +563,7 @@ def fwfm_fit_multiclass(
     _rust.fwfm_fit_multiclass_csr(
         indptr, indices, data, n_features, y, sw, field_ids, w0, w, V, r,
         optimizer, learning_rate, l2_linear, l2_factors, label_smoothing,
-        beta_1, beta_2, epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+        beta_1, beta_2, epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
         state=st_t, adam_state=adam_t, ftrl_state=ftrl_t, use_cuda=backend == "cuda",
     )
     # all state arrays are mutated in place; write the prepped arrays back into

@@ -8,8 +8,8 @@ factors `V (n, k)` plus one learned scalar weight per field pair,
 
 `R` initializes to ones, so a fresh FwFM is exactly a plain FM. Binary
 (logistic) and multiclass (softmax, one FwFM per class) classification through
-`_backend` with mini-batch `batch_size`; training is serial in v0.5 (`n_jobs`
-is accepted for API symmetry but does not parallelize FwFM). Early stopping,
+`_backend` with mini-batch `batch_size` and `n_jobs` threads per mini-batch.
+Early stopping,
 `partial_fit` / `warm_start`, save/load, and all four optimizers work exactly
 as for `FFMClassifier`; the optimizer-state hand-off (four parameter groups)
 round-trips through the Rust kernel.
@@ -42,6 +42,7 @@ from .fm import (
     _check_n_top,
     _check_X,
     _combine_weights,
+    _resolve_n_jobs,
     _select_class_slice,
     _smooth,
     _validate_X,
@@ -88,7 +89,7 @@ class _FwFMBase(_FFMBase):
             row_orders=row_orders, beta_1=self.beta_1, beta_2=self.beta_2,
             epsilon=self.epsilon, ftrl_beta=self.ftrl_beta,
             batch_size=self.batch_size, sample_weight=sample_weight,
-            backend=self.backend,
+            backend=self.backend, n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def _fit_core(self, X, y, loss, sample_weight=None):
@@ -160,7 +161,8 @@ class _FwFMBase(_FFMBase):
 
         def evaluate():
             scores = _backend.fwfm_predict(
-                X_val, self.field_ids_, work[0], work[1], work[2], work[3]
+                X_val, self.field_ids_, work[0], work[1], work[2], work[3],
+                n_jobs=_resolve_n_jobs(self.n_jobs),
             )
             return metric(y_val, scores)
 
@@ -426,7 +428,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
                 [
                     _backend.fwfm_predict(
                         X_val, self.field_ids_, float(work[0][c]), work[1][c], work[2][c],
-                        work[3][c],
+                        work[3][c], n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(n_classes)
                 ]
@@ -450,13 +452,14 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
                 [
                     _backend.fwfm_predict(
                         X, self.field_ids_, float(self.w0_[c]), self.w_[c], self.V_[c],
-                        self.r_[c], backend=self.backend,
+                        self.r_[c], backend=self.backend, n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(self.V_.shape[0])
                 ]
             )
         return _backend.fwfm_predict(
-            X, self.field_ids_, self.w0_, self.w_, self.V_, self.r_, backend=self.backend
+            X, self.field_ids_, self.w0_, self.w_, self.V_, self.r_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def predict_proba(self, X):

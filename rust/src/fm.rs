@@ -1,28 +1,30 @@
-//! FM prediction kernels (docs/math_spec.md).
+//! FM kernels (docs/math_spec.md, docs/optimization_spec.md).
 //!
 //! y_hat = w0 + sum_i w_i x_i
 //!       + 0.5 * sum_f [(sum_i v_{i,f} x_i)^2 - sum_i v_{i,f}^2 x_i^2]
 
-use rayon::prelude::*;
+use std::ops::Range;
 
-use crate::data::{dense_row_nonzeros, CsrView};
+use crate::data::{CsrView, Rows};
 use crate::optimizer::{
-    loss_grad, step_coord, step_param, AdamStateMut, FtrlStateMut, Loss, McState, Optimizer,
+    block_len, kernel, step_blocks, AdamStateMut, FtrlStateMut, Hyper, Loss, McState, Optimizer,
 };
+use crate::train::{add_factors, dot, fit_batches, Family, ParamsMut, RowLoss, Target};
 
 /// Score one row given its nonzero (index, value) pairs.
 /// `v` is row-major (n_features, k).
-#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn fm_score_row(
     indices: &[usize],
     values: &[f64],
     w0: f64,
     w: &[f64],
     v: &[f64],
-    k: usize,
     sum: &mut [f64],
     sum_sq: &mut [f64],
 ) -> f64 {
+    let k = sum.len();
+    let sum_sq = &mut sum_sq[..k];
     let mut s = w0;
     sum.fill(0.0);
     sum_sq.fill(0.0);
@@ -39,65 +41,46 @@ fn fm_score_row(
     s + 0.5 * pairwise
 }
 
-/// FM prediction over a dense C-contiguous (n_rows, n_features) matrix.
-pub fn predict_dense(x: &[f64], n_rows: usize, n_features: usize, w0: f64, w: &[f64], v: &[f64], k: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(n_rows);
-    let mut sum = vec![0.0; k];
-    let mut sum_sq = vec![0.0; k];
-    let mut idx_buf = Vec::new();
-    let mut val_buf = Vec::new();
-    for r in 0..n_rows {
-        let row = &x[r * n_features..(r + 1) * n_features];
-        dense_row_nonzeros(row, &mut idx_buf, &mut val_buf);
-        out.push(fm_score_row(&idx_buf, &val_buf, w0, w, v, k, &mut sum, &mut sum_sq));
+kernel! {
+    fn score_rows<K>[k](
+        rows: &Rows<'_>, start: usize, out: &mut [f64], w0: f64, w: &[f64], v: &[f64], k: usize,
+    ) {
+        let k = block_len::<K>(k);
+        let (mut sum, mut sum_sq) = (vec![0.0; k], vec![0.0; k]);
+        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        for (p, out) in out.iter_mut().enumerate() {
+            let values = rows.read(start + p, &mut idx, &mut val);
+            *out = fm_score_row(&idx, values, w0, w, v, &mut sum[..k], &mut sum_sq);
+        }
     }
-    out
 }
 
-/// FM prediction over a CSR matrix.
-pub fn predict_csr(csr: &CsrView, w0: f64, w: &[f64], v: &[f64], k: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(csr.n_rows());
-    let mut sum = vec![0.0; k];
-    let mut sum_sq = vec![0.0; k];
-    let mut idx_buf = Vec::new();
-    for r in 0..csr.n_rows() {
-        let (indices, values) = csr.row(r);
-        idx_buf.clear();
-        idx_buf.extend(indices.iter().map(|&i| i as usize));
-        out.push(fm_score_row(&idx_buf, values, w0, w, v, k, &mut sum, &mut sum_sq));
-    }
-    out
+/// FM prediction for `n_rows` rows. The result does not depend on `n_jobs`.
+pub fn predict(
+    rows: &Rows<'_>, n_rows: usize, w0: f64, w: &[f64], v: &[f64], k: usize, n_jobs: usize,
+) -> Vec<f64> {
+    rows.predict(n_rows, n_jobs, |z| z * k, |start, out| score_rows(rows, start, out, w0, w, v, k))
 }
 
 /// Score one CSR row from pre-update params, filling `cache[f] = sum_i v_{i,f} x_i`.
-///
-/// Uses the `(dot - sq)` accumulation order shared with the Python reference
-/// (`cache @ cache - sum((Vi*val)^2)`), so binary and multiclass training stay
-/// bit-parity with `_reference_train`. Indices are CSR (i64) column ids.
+#[inline(always)]
 fn train_score_row(
     indices: &[i64],
     values: &[f64],
     w0: f64,
     w: &[f64],
     v: &[f64],
-    k: usize,
     cache: &mut [f64],
 ) -> f64 {
+    let k = cache.len();
     cache.fill(0.0);
-    let mut s = w0;
-    let mut sq = 0.0;
+    let (mut s, mut sq) = (w0, [0.0; 4]);
     for (&i, &x) in indices.iter().zip(values) {
         let i = i as usize;
         s += w[i] * x;
-        let vi = &v[i * k..(i + 1) * k];
-        for f in 0..k {
-            let vx = vi[f] * x;
-            cache[f] += vx;
-            sq += vx * vx;
-        }
+        add_factors(cache, &v[i * k..][..k], x, &mut sq);
     }
-    let dot: f64 = cache.iter().map(|c| c * c).sum();
-    s + 0.5 * (dot - sq)
+    s + 0.5 * (dot(cache, cache) - sq.iter().sum::<f64>())
 }
 
 /// Per-FM mini-batch gradient scratch (docs/optimization_spec.md, "Mini-batch").
@@ -118,62 +101,80 @@ pub(crate) struct FmGradAccum {
     pub(crate) gv: Vec<f64>,        // n_features * k
     pub(crate) touched: Vec<usize>, // features touched this batch
     pub(crate) seen: Vec<bool>,     // membership flag for `touched`, n_features
+    features: Range<usize>,         // the n_features features it covers
+    first: bool,                    // whether the bias belongs to it
 }
 
 impl FmGradAccum {
+    #[cfg(all(feature = "cuda-backend", not(target_os = "macos")))]
     pub(crate) fn new(n_features: usize, k: usize) -> Self {
+        Self::for_range(0..n_features, true, k)
+    }
+
+    /// For one range of features; `first` adds the bias.
+    fn for_range(features: Range<usize>, first: bool, k: usize) -> Self {
+        let n_features = features.len();
         Self {
             g_w0: 0.0,
             gw: vec![0.0; n_features],
             gv: vec![0.0; n_features * k],
             touched: Vec::new(),
             seen: vec![false; n_features],
+            features,
+            first,
         }
     }
 
-    /// Add one row's data-gradient (`g` = dL/ds, already weighted), reading the
-    /// frozen factors `v` and the row's factor-sum `cache` from `train_score_row`.
-    fn add_row(&mut self, indices: &[i64], values: &[f64], g: f64, cache: &[f64], v: &[f64], k: usize) {
-        self.g_w0 += g;
+    /// Add one row's data-gradient (`g` = dL/ds, already weighted) for the covered
+    /// features, reading their frozen factors `v` (of all features) and the row's
+    /// factor-sum `cache` from `train_score_row`.
+    #[inline(always)]
+    fn add_row(&mut self, indices: &[i64], values: &[f64], g: f64, cache: &[f64], v: &[f64]) {
+        let k = cache.len();
+        if self.first {
+            self.g_w0 += g;
+        }
         for (&i, &x) in indices.iter().zip(values) {
             let i = i as usize;
-            if !self.seen[i] {
-                self.seen[i] = true;
-                self.touched.push(i);
+            if !self.features.contains(&i) {
+                continue;
             }
-            self.gw[i] += g * x;
-            let base = i * k;
+            let at = i - self.features.start;
+            if !self.seen[at] {
+                self.seen[at] = true;
+                self.touched.push(at);
+            }
+            self.gw[at] += g * x;
+            let (gv, vi) = (&mut self.gv[at * k..][..k], &v[i * k..][..k]);
             for f in 0..k {
-                self.gv[base + f] += g * (x * cache[f] - v[base + f] * x * x);
+                gv[f] += g * (x * cache[f] - vi[f] * x * x);
             }
         }
     }
 
-    /// Fold another partial accumulator's touched contributions into self,
-    /// clearing `other` back to zero for reuse. Reduces per-thread partials in
-    /// a fixed (thread-index) order so n_jobs>1 stays reproducible.
-    fn merge_from(&mut self, other: &mut FmGradAccum, k: usize) {
-        self.g_w0 += other.g_w0;
-        other.g_w0 = 0.0;
-        for &i in &other.touched {
-            if !self.seen[i] {
-                self.seen[i] = true;
-                self.touched.push(i);
-            }
-            self.gw[i] += other.gw[i];
-            other.gw[i] = 0.0;
-            let base = i * k;
-            for f in 0..k {
-                self.gv[base + f] += other.gv[base + f];
-                other.gv[base + f] = 0.0;
-            }
-            other.seen[i] = false;
+    /// Apply one update per touched coordinate (w0, then w, then V), then clear the
+    /// touched entries back to zero so the buffers are reusable.
+    fn apply(&mut self, p: &mut ParamsMut<'_>, bsz: f64, k: usize, h: &Hyper) {
+        if self.first {
+            p.step_w0(self.g_w0, bsz, h);
+            self.g_w0 = 0.0;
         }
-        other.touched.clear();
+        step_blocks(
+            &self.touched, p.w, &mut self.gw, bsz, h.l1_linear, h.l2_linear, &mut p.w_st, 1, h.lr,
+            h.opt,
+        );
+        step_blocks(
+            &self.touched, p.v, &mut self.gv, bsz, h.l1_factors, h.l2_factors, &mut p.v_st, k,
+            h.lr, h.opt,
+        );
+        for &i in &self.touched {
+            self.seen[i] = false;
+        }
+        self.touched.clear();
     }
 
-    /// Apply one update per touched coordinate (bias always), then clear the
-    /// touched entries back to zero so the buffers are reusable next batch.
+    /// `apply` for callers that keep the parameters and their state apart.
+    #[cfg(all(feature = "cuda-backend", not(target_os = "macos")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn flush(
         &mut self,
@@ -194,69 +195,57 @@ impl FmGradAccum {
         l1_factors: f64,
         l2_factors: f64,
     ) {
-        step_param(
-            w0, self.g_w0 / bsz, 0.0, 0.0, acc_w0,
-            adam.m_w0, adam.s_w0, adam.t_w0, ftrl.z_w0, ftrl.n_w0, lr, opt,
-        );
-        self.g_w0 = 0.0;
-        for &i in &self.touched {
-            step_coord(
-                &mut w[i], self.gw[i] / bsz, l1_linear, l2_linear, &mut acc_w[i],
-                adam.m_w, adam.s_w, adam.t_w, ftrl.z_w, ftrl.n_w, i, lr, opt,
-            );
-            self.gw[i] = 0.0;
-            let base = i * k;
-            for f in 0..k {
-                let vi = base + f;
-                step_coord(
-                    &mut v[vi], self.gv[vi] / bsz, l1_factors, l2_factors, &mut acc_v[vi],
-                    adam.m_v, adam.s_v, adam.t_v, ftrl.z_v, ftrl.n_v, vi, lr, opt,
-                );
-                self.gv[vi] = 0.0;
-            }
-            self.seen[i] = false;
-        }
-        self.touched.clear();
+        let h = Hyper { opt, lr, l1_linear, l2_linear, l1_factors, l2_factors };
+        self.apply(&mut ParamsMut::new(w0, w, v, acc_w0, acc_w, acc_v, adam, ftrl), bsz, k, &h);
     }
 }
 
-/// Accumulate a contiguous run of rows into `acc` from the frozen parameters.
-/// One unit of work for the (optionally parallel) batch fill; reads only shared
-/// state besides `acc`, so chunks run on independent threads.
-#[allow(clippy::too_many_arguments)]
-fn accumulate_chunk(
-    acc: &mut FmGradAccum,
-    chunk: &[i64],
-    csr: &CsrView,
-    y: &[f64],
-    sample_weight: &[f64],
-    w0: f64,
-    w: &[f64],
-    v: &[f64],
-    k: usize,
-    loss: Loss,
-) {
-    let mut cache = vec![0.0; k];
-    for &r in chunk {
-        let (indices, values) = csr.row(r as usize);
-        let s = train_score_row(indices, values, w0, w, v, k, &mut cache);
-        let g = sample_weight[r as usize] * loss_grad(loss, s, y[r as usize]);
-        acc.add_row(indices, values, g, &cache, v, k);
+kernel! {
+    /// Per-row training (batch_size = 1) of one model per class, for rows that list
+    /// no column twice. A coordinate's gradient then depends only on its own old
+    /// value, the row's loss gradient and the factor sums, so each row updates the
+    /// parameters in place: the same result as a one-row batch without its scratch.
+    fn fit_rows<K>[k](
+        csr: &CsrView<'_>, row_orders: &[i64], loss: &RowLoss<'_>, models: &mut [ParamsMut<'_>],
+        k: usize, h: &Hyper,
+    ) {
+        let k = block_len::<K>(k);
+        let mut s = vec![0.0; models.len()];
+        let (mut caches, mut grad) = (vec![0.0; models.len() * k], vec![0.0; k]);
+        let grad = &mut grad[..k];
+        for &r in row_orders {
+            let (indices, values) = csr.row(r as usize);
+            for (c, p) in models.iter().enumerate() {
+                s[c] = train_score_row(
+                    indices, values, p.w0[0], p.w, p.v, &mut caches[c * k..][..k],
+                );
+            }
+            loss.grad(r as usize, &mut s);
+            for (c, p) in models.iter_mut().enumerate() {
+                let (g, cache) = (s[c], &caches[c * k..][..k]);
+                p.step_w0(g, 1.0, h);
+                for (&i, &x) in indices.iter().zip(values) {
+                    let i = i as usize;
+                    p.step_w(i, g * x, h);
+                    let vi = &p.v[i * k..(i + 1) * k];
+                    for f in 0..k {
+                        grad[f] = g * (x * cache[f] - vi[f] * x * x);
+                    }
+                    p.step_v(i * k, grad, h);
+                }
+            }
+        }
     }
 }
 
 /// Train an FM in place (docs/optimization_spec.md).
 ///
 /// Mirrors `_reference_train.fm_fit_reference`: each epoch's `n_rows` entries in
-/// `row_orders` are consumed in `batch_size` chunks; per-row gradients come from
-/// the frozen batch-start parameters, are averaged over the batch, and applied
-/// once per touched coordinate (lazy L2, update order w0 -> w -> V). batch_size=1
-/// is the per-row path. For logistic loss, y must be 0/1.
-///
-/// `n_jobs` (>= 1) splits each batch into that many contiguous chunks accumulated
-/// in parallel, then reduced in chunk order; n_jobs=1 is the serial path and is
-/// bit-identical to the reference. n_jobs>1 differs only in float summation order
-/// (reproducible for a fixed n_jobs).
+/// `row_orders` are consumed in `batch_size` chunks; scores come from the frozen
+/// batch-start parameters, data-gradients are averaged over the batch, and each
+/// touched coordinate is updated once (lazy L2). batch_size=1 is the per-row SGD
+/// path. Up to `n_jobs` (>= 1) threads share a batch (see `fit_batches`), which does
+/// not change the result.
 ///
 /// `adam`/`ftrl` hold the per-coordinate optimizer state: kernel-local
 /// (`AdamBuf`/`FtrlBuf`) for a single all-epochs call, or caller-provided
@@ -288,47 +277,94 @@ pub fn fit_csr(
     row_orders: &[i64],
 ) {
     let n = w.len();
-    let n_threads = n_jobs.max(1);
-    // One reusable partial accumulator per thread; thread 0 doubles as the
-    // reduced batch accumulator.
-    let mut accs: Vec<FmGradAccum> = (0..n_threads).map(|_| FmGradAccum::new(n, k)).collect();
-    for epoch in row_orders.chunks(n_rows) {
-        for batch in epoch.chunks(batch_size) {
-            if n_threads == 1 {
-                accumulate_chunk(&mut accs[0], batch, csr, y, sample_weight, *w0, w, v, k, loss);
-            } else {
-                let chunk_len = batch.len().div_ceil(n_threads);
-                let (w_ro, v_ro): (&[f64], &[f64]) = (w, v);
-                accs.par_iter_mut()
-                    .zip(batch.par_chunks(chunk_len))
-                    .for_each(|(acc, chunk)| {
-                        accumulate_chunk(acc, chunk, csr, y, sample_weight, *w0, w_ro, v_ro, k, loss);
-                    });
-                let (head, tail) = accs.split_at_mut(1);
-                for other in tail.iter_mut() {
-                    head[0].merge_from(other, k);
-                }
+    let h = Hyper { opt, lr, l1_linear, l2_linear, l1_factors, l2_factors };
+    let loss = RowLoss { sample_weight, target: Target::Scalar { y, loss } };
+    let mut p = ParamsMut::new(w0, w, v, acc_w0, acc_w, acc_v, &mut adam, &mut ftrl);
+    if batch_size == 1 && csr.rows_are_unique(n) {
+        return fit_rows(csr, row_orders, &loss, std::slice::from_mut(&mut p), k, &h);
+    }
+    let row_cost = csr.mean_nnz() * k;
+    let models = std::slice::from_mut(&mut p);
+    fit_batches(&Fm { k }, csr, &loss, models, &h, row_cost, n_rows, batch_size, n_jobs, row_orders);
+}
+
+/// The FM in the mini-batch loop. `kept` holds the factor sums of the row.
+struct Fm {
+    k: usize,
+}
+
+kernel! {
+    fn score_block<K>[k](
+        csr: &CsrView<'_>, rows: &[i64], loss: &RowLoss<'_>, models: &[ParamsMut<'_>],
+        g: &mut [f64], caches: &mut [f64], k: usize,
+    ) {
+        let (k, n_classes) = (block_len::<K>(k), models.len());
+        for (b, &r) in rows.iter().enumerate() {
+            let (indices, values) = csr.row(r as usize);
+            let g = &mut g[b * n_classes..][..n_classes];
+            for (c, p) in models.iter().enumerate() {
+                let cache = &mut caches[(b * n_classes + c) * k..][..k];
+                g[c] = train_score_row(indices, values, p.w0[0], p.w, p.v, cache);
             }
-            accs[0].flush(
-                batch.len() as f64, w0, w, v, acc_w0, acc_w, acc_v, &mut adam, &mut ftrl, k, opt,
-                lr, l1_linear, l2_linear, l1_factors, l2_factors,
-            );
+            loss.grad(r as usize, g);
         }
+    }
+}
+
+kernel! {
+    fn add_block<K>[k](
+        csr: &CsrView<'_>, rows: &[i64], c: usize, n_classes: usize, v: &[f64], g: &[f64],
+        caches: &[f64], acc: &mut FmGradAccum, k: usize,
+    ) {
+        let k = block_len::<K>(k);
+        for (b, &r) in rows.iter().enumerate() {
+            let (indices, values) = csr.row(r as usize);
+            let at = b * n_classes + c;
+            acc.add_row(indices, values, g[at], &caches[at * k..][..k], v);
+        }
+    }
+}
+
+impl Family for Fm {
+    type Acc = FmGradAccum;
+
+    fn acc(&self, features: Range<usize>, first: bool) -> FmGradAccum {
+        FmGradAccum::for_range(features, first, self.k)
+    }
+
+    fn kept(&self) -> usize {
+        self.k
+    }
+
+    fn score(
+        &self, csr: &CsrView, rows: &[i64], loss: &RowLoss<'_>, models: &[ParamsMut<'_>],
+        g: &mut [f64], kept: &mut [f64],
+    ) {
+        score_block(csr, rows, loss, models, g, kept, self.k);
+    }
+
+    fn add(
+        &self, csr: &CsrView, rows: &[i64], c: usize, n_classes: usize, model: &ParamsMut<'_>,
+        g: &[f64], kept: &[f64], acc: &mut FmGradAccum,
+    ) {
+        add_block(csr, rows, c, n_classes, model.v, g, kept, acc, self.k);
+    }
+
+    fn apply(&self, acc: &mut FmGradAccum, p: &mut ParamsMut<'_>, bsz: f64, h: &Hyper) {
+        acc.apply(p, bsz, self.k, h);
     }
 }
 
 /// Train a multiclass (softmax) FM in place (docs/optimization_spec.md).
 ///
 /// Mirrors `_reference_train.fm_fit_multiclass_reference`: one FM per class,
-/// coupled only through the softmax gradient `sample_weight * (p_c - target_c)`
-/// (target uses label smoothing: `1 - eps` for the true class, `eps / (C - 1)`
-/// otherwise). Per-class logits and factor caches come from the frozen
-/// batch-start parameters; each class accumulates and flushes independently over
-/// the shared touched-feature set. `w0` is (C,), `w` is row-major (C, n_features),
-/// `v` is row-major (C, n_features, k); `y` holds class indices in [0, n_classes).
-/// `st` holds the per-class optimizer state (AdaGrad accumulators + Adam/FTRL
-/// per-coordinate state): kernel-local for a single all-epochs call, or
-/// caller-provided backing round-tripped across epoch-driven early-stopping calls.
+/// coupled only through the softmax gradient `sample_weight * (p_c - target_c)`,
+/// with label smoothing. `w0` is (C,), `w` is row-major (C, n_features), `v` is
+/// row-major (C, n_features, k); `y` holds class indices in [0, n_classes).
+/// `n_jobs` as in `fit_csr`. `st` holds the per-class optimizer state (AdaGrad
+/// accumulators + Adam/FTRL per-coordinate state): kernel-local for a single
+/// all-epochs call, or caller-provided backing round-tripped across epoch-driven
+/// early-stopping calls.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_multiclass_csr(
     csr: &CsrView,
@@ -337,8 +373,7 @@ pub fn fit_multiclass_csr(
     w0: &mut [f64],
     w: &mut [f64],
     v: &mut [f64],
-    mut st: McState<'_>,
-    n_classes: usize,
+    st: McState<'_>,
     n_features: usize,
     k: usize,
     opt: Optimizer,
@@ -350,68 +385,31 @@ pub fn fit_multiclass_csr(
     label_smoothing: f64,
     n_rows: usize,
     batch_size: usize,
+    n_jobs: usize,
     row_orders: &[i64],
 ) {
     let n = n_features;
-    let mut accums: Vec<FmGradAccum> = (0..n_classes).map(|_| FmGradAccum::new(n, k)).collect();
-    let off = if n_classes > 1 {
-        label_smoothing / (n_classes as f64 - 1.0)
-    } else {
-        0.0
-    };
-    let mut probs = vec![0.0; n_classes]; // logits, then exp(.), then probabilities
-    let mut caches = vec![0.0; n_classes * k];
-    let mut cache = vec![0.0; k];
-    for epoch in row_orders.chunks(n_rows) {
-        for batch in epoch.chunks(batch_size) {
-            for &r in batch {
-                let (indices, values) = csr.row(r as usize);
-                let yc = y[r as usize] as usize;
-                let sw = sample_weight[r as usize];
-                // pass 1: per-class logit + factor cache from frozen parameters
-                for c in 0..n_classes {
-                    let w_c = &w[c * n..(c + 1) * n];
-                    let v_c = &v[c * n * k..(c + 1) * n * k];
-                    probs[c] = train_score_row(indices, values, w0[c], w_c, v_c, k, &mut cache);
-                    caches[c * k..(c + 1) * k].copy_from_slice(&cache);
-                }
-                // stable softmax: subtract max, sum exp in class order
-                let maxl = probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mut sum_ex = 0.0;
-                for p in probs.iter_mut() {
-                    *p = (*p - maxl).exp();
-                    sum_ex += *p;
-                }
-                // accumulate the per-class softmax gradient into each class's scratch
-                for c in 0..n_classes {
-                    let p = probs[c] / sum_ex;
-                    let target = if c == yc { 1.0 - label_smoothing } else { off };
-                    let g = sw * (p - target);
-                    let cache_c = &caches[c * k..(c + 1) * k];
-                    let v_c = &v[c * n * k..(c + 1) * n * k];
-                    accums[c].add_row(indices, values, g, cache_c, v_c, k);
-                }
-            }
-            // flush each class over the shared touched-feature set
-            let bsz = batch.len() as f64;
-            for c in 0..n_classes {
-                let (wr, vr) = (c * n..(c + 1) * n, c * n * k..(c + 1) * n * k);
-                let (acc_w0_c, acc_w_c, acc_v_c, mut adam_c, mut ftrl_c) =
-                    st.class_views(c, n, n * k);
-                accums[c].flush(
-                    bsz, &mut w0[c], &mut w[wr], &mut v[vr],
-                    acc_w0_c, acc_w_c, acc_v_c, &mut adam_c, &mut ftrl_c, k,
-                    opt, lr, l1_linear, l2_linear, l1_factors, l2_factors,
-                );
-            }
-        }
+    let h = Hyper { opt, lr, l1_linear, l2_linear, l1_factors, l2_factors };
+    let loss = RowLoss { sample_weight, target: Target::Softmax { y, smoothing: label_smoothing } };
+    let mut models = st.split(w0, w, v, n, n * k);
+    if batch_size == 1 && csr.rows_are_unique(n) {
+        return fit_rows(csr, row_orders, &loss, &mut models, k, &h);
     }
+    let row_cost = csr.mean_nnz() * k;
+    fit_batches(
+        &Fm { k }, csr, &loss, &mut models, &h, row_cost, n_rows, batch_size, n_jobs, row_orders,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::optimizer::{AdamBuf, FtrlBuf, McBuf};
+
+    #[allow(clippy::too_many_arguments)]
+    fn predict_dense(x: &[f64], n_rows: usize, n_features: usize, w0: f64, w: &[f64], v: &[f64], k: usize) -> Vec<f64> {
+        predict(&Rows::Dense { x, n_features }, n_rows, w0, w, v, k, 1)
+    }
 
     /// Naive O(z^2 k) pairwise sum, the math_spec definition.
     fn fm_naive(indices: &[usize], values: &[f64], w0: f64, w: &[f64], v: &[f64], k: usize) -> f64 {
@@ -504,8 +502,8 @@ mod tests {
         let mut v = vec![0.0, 0.0]; // (C=2, n=1, k=1)
         let mut mcb = McBuf::new(false, false, 2, 1, 1);
         fit_multiclass_csr(
-            &csr, &[0], &[1.0], &mut w0, &mut w, &mut v, mcb.view(), 2, 1, 1, Optimizer::Sgd, 1.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 1, 1, &[0],
+            &csr, &[0], &[1.0], &mut w0, &mut w, &mut v, mcb.view(), 1, 1, Optimizer::Sgd, 1.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 1, 1, 1, &[0],
         );
         assert!((w0[0] - 0.5).abs() < 1e-15);
         assert!((w0[1] + 0.5).abs() < 1e-15);

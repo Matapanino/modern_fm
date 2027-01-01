@@ -2,8 +2,8 @@
 
 Binary (logistic) and multiclass (softmax, one FFM per class) classification and
 regression (squared loss), trained through `_backend` with configurable
-`batch_size` (mini-batch gradient averaging) and `n_jobs` rayon row-parallelism
-(binary/regression; multiclass is serial). `field_ids` may be passed at fit time
+`batch_size` (mini-batch gradient averaging) and `n_jobs` threads per mini-batch.
+`field_ids` may be passed at fit time
 (one field id per feature/column); when omitted, each column becomes its own
 field (so `fit(X, y)` works under the sklearn API). The mapping is stored on the
 model (`field_ids_`, `n_fields_`) so predict-time calls do not take it.
@@ -219,7 +219,10 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             )
 
         def evaluate():
-            scores = _backend.ffm_predict(X_val, self.field_ids_, work[0], work[1], work[2])
+            scores = _backend.ffm_predict(
+                X_val, self.field_ids_, work[0], work[1], work[2],
+                n_jobs=_resolve_n_jobs(self.n_jobs),
+            )
             return metric(y_val, scores)
 
         def snapshot():
@@ -245,7 +248,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
         check_is_fitted(self)
         X = _validate_X(self, X, reset=False)
         return _backend.ffm_predict(
-            X, self.field_ids_, self.w0_, self.w_, self.V_, backend=self.backend
+            X, self.field_ids_, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def _partial_field_ids(self, field_ids, n_features, first_call):
@@ -289,6 +293,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             l1_linear=self.l1_linear, l1_factors=self.l1_factors, row_orders=row_orders,
             beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sample_weight,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
         if multiclass:
             w0, w, V = _backend.ffm_fit_multiclass(
@@ -299,8 +304,7 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
         else:
             w0, w, V = _backend.ffm_fit(
                 X, y, self.field_ids_, (w0, w, V), loss=loss,
-                n_jobs=_resolve_n_jobs(self.n_jobs), backend=self.backend,
-                **common, **self._opt_state,
+                backend=self.backend, **common, **self._opt_state,
             )
             self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)
@@ -478,6 +482,7 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
             epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta,
             batch_size=self.batch_size,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
             sample_weight=sw,
             backend=self.backend,
             **opt,
@@ -542,6 +547,7 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
                 row_orders=row_orders[e : e + 1], label_smoothing=self.label_smoothing,
                 beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
                 ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sw_tr,
+                n_jobs=_resolve_n_jobs(self.n_jobs),
                 state=state, adam_state=adam_state, ftrl_state=ftrl_state,
                 backend=self.backend,
             )
@@ -550,7 +556,8 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
             logits = np.column_stack(
                 [
                     _backend.ffm_predict(
-                        X_val, self.field_ids_, float(work[0][c]), work[1][c], work[2][c]
+                        X_val, self.field_ids_, float(work[0][c]), work[1][c], work[2][c],
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(n_classes)
                 ]
@@ -585,12 +592,14 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
                         self.w_[c],
                         self.V_[c],
                         backend=self.backend,
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(self.V_.shape[0])
                 ]
             )
         return _backend.ffm_predict(
-            X, self.field_ids_, self.w0_, self.w_, self.V_, backend=self.backend
+            X, self.field_ids_, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def predict_proba(self, X):
