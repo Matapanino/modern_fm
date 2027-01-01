@@ -8,6 +8,8 @@ All notable changes to `modern_fm` are documented here. This project adheres to
 - Preserve column names and check column order with Polars 2 on older scikit-learn.
 - Validate FM and FFM regression targets for early stopping. A single-column
   validation target now produces one error per observation.
+- Fix Adam with early stopping in FM and FFM (binary and regression): `beta_1`,
+  `beta_2` and `epsilon` were ignored there and the defaults were used.
 - Allow a fit-only `eval_metric` callable for FM and FFM regression early stopping.
 
 ## [1.1.2] - 2026-09-05
