@@ -31,12 +31,13 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
+    fit_epochs,
     regression_eval_set,
     regression_metric,
     run_epochs,
     split_indices,
 )
-from ._partial import make_opt_state, partial_fit_classes, warm_resume
+from ._partial import check_incremental, make_opt_state, partial_fit_classes, warm_resume
 from ._reference_train import (
     OPTIMIZERS,
     init_fm_multiclass_params,
@@ -254,7 +255,8 @@ class _FMBase(BaseEstimator, ModelIOMixin):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.fm_fit(
+        w0, w, V = fit_epochs(
+            _backend.fm_fit, self.average,
             X, y, params,
             loss=loss,
             optimizer=self.optimizer,
@@ -351,7 +353,8 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, best_state = best
         if best_state is not None:
@@ -470,6 +473,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.loss = loss
@@ -498,6 +502,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, sample_weight=None, eval_set=None):
         self._validate_common()
@@ -540,6 +545,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         optimizer state. Pass ``classes`` (all labels) on the first call (sklearn
         convention); binary-vs-multiclass is frozen then. See docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         if self.loss not in ("logistic", "softmax"):
             raise ValueError(f"unknown loss {self.loss!r} for FMClassifier")
         if isinstance(self.class_weight, str) and self.class_weight == "balanced":
@@ -585,7 +591,8 @@ class FMClassifier(ClassifierMixin, _FMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.fm_fit_multiclass(
+        w0, w, V = fit_epochs(
+            _backend.fm_fit_multiclass, self.average,
             X, y_idx, params,
             optimizer=self.optimizer,
             learning_rate=self.learning_rate,
@@ -685,7 +692,8 @@ class FMClassifier(ClassifierMixin, _FMBase):
             return (work[0].copy(), work[1].copy(), work[2].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V = best
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
@@ -757,6 +765,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.optimizer = optimizer
@@ -782,6 +791,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, sample_weight=None, eval_set=None, *, eval_metric=None):
         """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
@@ -807,6 +817,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         """Incremental fit on a chunk: one pass in natural row order, continuing the
         optimizer state. See docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         first_call = not hasattr(self, "n_features_in_")
         X = _validate_X(self, X, reset=first_call)
         sw = _check_sample_weight(sample_weight, X.shape[0])

@@ -26,10 +26,16 @@ from . import _backend, _inspect
 from ._base import check_is_fitted
 from ._early_stop import (
     classification_eval_set,
+    fit_epochs,
     run_epochs,
     split_indices,
 )
-from ._partial import make_opt_state_fwfm, partial_fit_classes, warm_resume_fwfm
+from ._partial import (
+    check_incremental,
+    make_opt_state_fwfm,
+    partial_fit_classes,
+    warm_resume_fwfm,
+)
 from ._reference_train import (
     init_fwfm_multiclass_params,
     init_fwfm_params,
@@ -105,7 +111,8 @@ class _FwFMBase(_FFMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V, R = _backend.fwfm_fit(
+        w0, w, V, R = fit_epochs(
+            _backend.fwfm_fit, self.average,
             X, y, self.field_ids_, params, loss=loss,
             **self._backend_common(sample_weight, row_orders), **opt,
         )
@@ -170,7 +177,8 @@ class _FwFMBase(_FFMBase):
             return (work[0], work[1].copy(), work[2].copy(), work[3].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, R = best
         return self._store_fitted(w0, w, V, R, n_features, n_iter, multiclass=False)
@@ -246,6 +254,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.loss = loss
@@ -274,6 +283,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, field_ids=None, sample_weight=None, eval_set=None):
         self._validate_common()
@@ -319,6 +329,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         """Incremental fit on a chunk: one pass in natural row order, continuing the
         optimizer state (see FFMClassifier.partial_fit and docs/api_design.md)."""
         self._validate_common()
+        check_incremental(self)
         if self.loss not in ("logistic", "softmax"):
             raise ValueError(f"unknown loss {self.loss!r} for FwFMClassifier")
         if isinstance(self.class_weight, str) and self.class_weight == "balanced":
@@ -366,7 +377,8 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V, R = _backend.fwfm_fit_multiclass(
+        w0, w, V, R = fit_epochs(
+            _backend.fwfm_fit_multiclass, self.average,
             X, y_idx, field_ids, params, label_smoothing=self.label_smoothing,
             **self._backend_common(sw, row_orders), **opt,
         )
@@ -439,7 +451,8 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
             return (work[0].copy(), work[1].copy(), work[2].copy(), work[3].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, R = best
         return self._store_fitted(w0, w, V, R, n_features, n_iter, multiclass=True)

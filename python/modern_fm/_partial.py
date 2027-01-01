@@ -54,6 +54,12 @@ def make_opt_state_fwfm(optimizer, w0, w, V, R):
     return {"state": [z(w0), z(w), z(V), z(R)]}
 
 
+def check_incremental(estimator):
+    """Options that need the whole data of a `fit` have no meaning for a stream of chunks."""
+    if estimator.average:
+        raise ValueError("partial_fit does not support average=True")
+
+
 def partial_fit_classes(estimator, y, classes):
     """scikit-learn's first-call ``classes`` convention for incremental classifiers.
 

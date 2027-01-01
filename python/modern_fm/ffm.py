@@ -29,12 +29,13 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
+    fit_epochs,
     regression_eval_set,
     regression_metric,
     run_epochs,
     split_indices,
 )
-from ._partial import make_opt_state, partial_fit_classes, warm_resume
+from ._partial import check_incremental, make_opt_state, partial_fit_classes, warm_resume
 from ._reference_train import (
     OPTIMIZERS,
     init_ffm_multiclass_params,
@@ -128,7 +129,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.ffm_fit(
+        w0, w, V = fit_epochs(
+            _backend.ffm_fit, self.average,
             X, y, self.field_ids_, params,
             loss=loss,
             optimizer=self.optimizer,
@@ -230,7 +232,8 @@ class _FFMBase(BaseEstimator, ModelIOMixin):
             return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, best_state = best
         if best_state is not None:
@@ -346,6 +349,7 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.loss = loss
@@ -374,6 +378,7 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, field_ids=None, sample_weight=None, eval_set=None):
         self._validate_common()
@@ -421,6 +426,7 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
         (the field map) is set on the first call and validated thereafter. See
         docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         if self.loss not in ("logistic", "softmax"):
             raise ValueError(f"unknown loss {self.loss!r} for FFMClassifier")
         if isinstance(self.class_weight, str) and self.class_weight == "balanced":
@@ -467,7 +473,8 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.ffm_fit_multiclass(
+        w0, w, V = fit_epochs(
+            _backend.ffm_fit_multiclass, self.average,
             X, y_idx, field_ids, params,
             optimizer=self.optimizer,
             learning_rate=self.learning_rate,
@@ -568,7 +575,8 @@ class FFMClassifier(ClassifierMixin, _FFMBase):
             return (work[0].copy(), work[1].copy(), work[2].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V = best
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
@@ -650,6 +658,7 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.optimizer = optimizer
@@ -675,6 +684,7 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(
         self, X, y, field_ids=None, sample_weight=None, eval_set=None, *, eval_metric=None
@@ -705,6 +715,7 @@ class FFMRegressor(RegressorMixin, _FFMBase):
         optimizer state. ``field_ids`` is set on the first call and validated
         thereafter. See docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         first_call = not hasattr(self, "n_features_in_")
         X = _validate_X(self, X, reset=first_call)
         self._partial_field_ids(field_ids, X.shape[1], first_call)
