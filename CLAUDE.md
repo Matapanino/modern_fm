@@ -42,8 +42,8 @@ multi-epoch Rust call. `partial_fit` (sklearn first-call `classes`) and `warm_st
 incremental/streaming training for all estimators, with an exact
 optimizer-state round-trip (`python/modern_fm/_partial.py`). Estimators:
 `FMRegressor`, `FMClassifier`, `FFMClassifier`, `FFMRegressor`, and
-`FwFMClassifier` (field-weighted FM, `docs/math_spec_fwfm.md` +
-`rust/src/fwfm.rs`; serial); scikit-learn is a runtime dependency and
+`FwFMClassifier` / `FwFMRegressor` (field-weighted FM, `docs/math_spec_fwfm.md` +
+`rust/src/fwfm.rs`); scikit-learn is a runtime dependency and
 `check_estimator`-clean. The path to a stable release — the
 remaining v1.0 work (calibration, top-interactions, docs site, real-data
 benchmark, API freeze; FwFM shipped in v0.5) and the `## v1.0 — criteria` gate

@@ -6,7 +6,8 @@
 |---|---|---|---|
 | `numpy.ndarray` (2D, float32/float64) | yes | yes | C-contiguous preferred |
 | `scipy.sparse.csr_matrix` / `csr_array` | yes | yes | canonical format; others converted with a warning |
-| integer-encoded categoricals | via helper encoder | via helper encoder | one-hot → CSR |
+| categorical columns | via `CategoricalEncoder` | via `CategoricalEncoder` | one-hot → CSR |
+| numeric columns of a table | `CategoricalEncoder(numeric_features=[...])` | same | weights on the two nearest quantile knots → CSR |
 
 Labels `y`: 1D array. Regression: float. Binary: {0, 1} (anything 2-class is
 mapped via `classes_`). Multiclass: arbitrary labels mapped via `classes_`.

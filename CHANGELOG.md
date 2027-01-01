@@ -8,6 +8,25 @@ All notable changes to `modern_fm` are documented here. This project adheres to
 - Preserve column names and check column order with Polars 2 on older scikit-learn.
 - Validate FM and FFM regression targets for early stopping. A single-column
   validation target now produces one error per observation.
+- Fix Adam with early stopping in FM and FFM (binary and regression): `beta_1`,
+  `beta_2` and `epsilon` were ignored there and the defaults were used.
+- `CategoricalEncoder(numeric_features=[...])` encodes numeric columns by linear
+  interpolation between quantile knots, so that the models can learn curves from them.
+- `average=True` on every estimator keeps the mean of the per-epoch parameters.
+- Add `FwFMRegressor`.
+- `CategoricalEncoder` accepts missing values in object columns. NaN in a float column
+  is now a category of its own; it raised an error under `handle_unknown="error"` and
+  was dropped under `"ignore"`.
+- Train faster on the CPU. Per-row training (`batch_size=1`) takes about a third of
+  the time for FM and FFM and less than half for FwFM; mini-batches gain too. FwFM now
+  sums each field first, so its cost grows with the number of fields in a row and no
+  longer with the square of its nonzeros.
+- `n_jobs` no longer changes the result, not even in the last bits. It now also
+  applies to multiclass models, to FwFM and to prediction. Small batches stay on one
+  thread instead of getting slower, and the gradient buffers exist once instead of
+  once per thread.
+- Fix a hang in forked child processes of a process that had trained in parallel.
+- Results differ from 1.1.2 in the last bits because sums are taken in another order.
 - Allow a fit-only `eval_metric` callable for FM and FFM regression early stopping.
 
 ## [1.1.2] - 2026-09-05

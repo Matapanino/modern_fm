@@ -10,10 +10,14 @@ from modern_fm import (
     FMClassifier,
     FMRegressor,
     FwFMClassifier,
+    FwFMRegressor,
     NotFittedError,
 )
+from sklearn.base import clone
 
-ESTIMATORS = [FMClassifier, FMRegressor, FFMClassifier, FFMRegressor, FwFMClassifier]
+ESTIMATORS = [
+    FMClassifier, FMRegressor, FFMClassifier, FFMRegressor, FwFMClassifier, FwFMRegressor,
+]
 
 
 def _fit(cls, seed=0):
@@ -23,7 +27,7 @@ def _fit(cls, seed=0):
     model = cls(random_state=0, max_iter=20)
     if cls in (FFMClassifier, FwFMClassifier):
         model.fit(X, y, field_ids=np.arange(5) % 2)
-    elif cls is FFMRegressor:
+    elif cls in (FFMRegressor, FwFMRegressor):
         model.fit(X, X[:, 0], field_ids=np.arange(5) % 2)
     elif cls is FMRegressor:
         model.fit(X, X[:, 0])
@@ -40,7 +44,7 @@ def test_save_load_preserves_predictions(cls, tmp_path):
     loaded = cls.load_model(path)
     np.testing.assert_array_equal(loaded.predict(X), model.predict(X))
     assert loaded.get_params() == model.get_params()
-    if cls not in (FMRegressor, FFMRegressor):
+    if cls not in (FMRegressor, FFMRegressor, FwFMRegressor):
         np.testing.assert_array_equal(loaded.predict_proba(X), model.predict_proba(X))
         np.testing.assert_array_equal(loaded.classes_, model.classes_)
 
@@ -87,3 +91,14 @@ def test_save_model_carries_format_version(tmp_path):
     with open(path, "rb") as f:
         state = pickle.load(f)
     assert state["format_version"] == 1
+
+
+@pytest.mark.parametrize("cls", ESTIMATORS)
+def test_estimator_pickled_by_an_older_version(cls):
+    """A parameter that 1.1 did not have takes its default."""
+    model, X = _fit(cls)
+    expected = model.predict(X)
+    del model.__dict__["average"]
+    np.testing.assert_array_equal(model.predict(X), expected)
+    assert model.get_params()["average"] is False
+    clone(model)

@@ -4,13 +4,17 @@ import pickle
 
 import numpy as np
 import pytest
-from modern_fm import FFMRegressor, FMRegressor
+from modern_fm import FFMRegressor, FMRegressor, FwFMRegressor
 from modern_fm import _early_stop as es
 from sklearn.exceptions import DataConversionWarning
 
 X = np.arange(12, dtype=float).reshape(6, 2) / 12
 Y = np.arange(6, dtype=float)
-MODELS = [(FMRegressor, {}), (FFMRegressor, {"field_ids": [0, 1]})]
+MODELS = [
+    (FMRegressor, {}),
+    (FFMRegressor, {"field_ids": [0, 1]}),
+    (FwFMRegressor, {"field_ids": [0, 1]}),
+]
 
 
 def test_column_targets():

@@ -23,7 +23,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust 1.101 crashes on Windows while it compiles the numpy crate
+      # (rust-lang/rust#164207, fixed in 1.103). Go back to stable then.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.os == 'windows-latest' && '1.100.1' || 'stable' }}
       - name: Install (builds the Rust extension via maturin)
         run: pip install -e ".[dev]"
       - name: Tests

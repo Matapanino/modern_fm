@@ -96,8 +96,8 @@ theta   = 0                                          if |z| <= l1
 
 The `(z, n)` state is internal to one `fit` call; L1 produces **exact zeros**
 (`|z| <= l1`), which AdaGrad/Adam never do. With mini-batch, FTRL steps once per
-batch on the batch-mean data gradient; with `n_jobs>1` the parallel accumulator
-sums only data gradients, so FTRL composes with both unchanged. FTRL + early
+batch on the batch-mean data gradient, and the accumulators sum only data gradients,
+so FTRL composes with mini-batches and `n_jobs` unchanged. FTRL + early
 stopping is **deferred in v0.2** (its `(z, n)` state is not round-tripped), like
 Adam. `l1_* > 0` with a non-FTRL optimizer raises `ValueError`.
 
@@ -111,6 +111,25 @@ Adam. `l1_* > 0` with a non-FTRL optimizer raises `ValueError`.
   following libffm) from the seeded RNG
 - early stopping: evaluate `eval_metric` on eval_set each epoch; stop after
   `patience` epochs without `min_delta` improvement; optionally restore best
+
+## Averaging
+
+With `average=True` the fitted parameters are the mean of the parameters after each
+epoch, epoch `t` having weight `t`:
+
+```
+mean_1 = theta_1
+mean_t = mean_{t-1} + 2 / (t + 1) * (theta_t - mean_{t-1})
+```
+
+Training itself goes on from `theta_t`, so the mean is free of extra hyperparameters
+and does not change the path. With early stopping, the validation metric is that of
+`mean_t`, and the best `mean_t` is restored.
+
+The mean lags behind `theta_t`. It helps a little when the last epochs only move the
+parameters back and forth, and it hurts when `max_iter` ends the fit while the loss
+still falls. Set `max_iter` high enough for early stopping to end it, and compare both
+on validation data.
 
 ## Mini-batch (v0.2)
 
@@ -142,27 +161,33 @@ bit-for-bit identical to the v0.1 path. Rows within a batch are accumulated in
 `row_orders` order so the floating-point sum matches between the NumPy reference
 and the Rust kernel.
 
-## Parallelism (Rust, v0.2)
+## Parallelism (Rust)
 
-Deterministic **parallel-accumulate, serial-apply** with `rayon` (`n_jobs`
-threads), not lock-free Hogwild — chosen so results stay reproducible and
-parity-testable. Within each batch:
+`n_jobs` bounds the `rayon` threads that share the work on one batch. It is not
+lock-free Hogwild: **the result does not depend on `n_jobs`**, bit for bit. Within
+each batch:
 
-- the batch's rows are split into `n_jobs` contiguous chunks; each chunk's
-  gradients are accumulated into its own partial accumulator on a separate
-  thread (the frozen batch-start parameters are read-only, so no races);
-- the partial accumulators are reduced in chunk order into one, then a single
-  serial flush applies the updates (and steps the AdaGrad/Adam state once).
+- the threads split the *rows* to compute the scores and loss gradients from the
+  frozen batch-start parameters;
+- they then split the *features* (and, for softmax, the classes) into ranges with
+  about equally many nonzeros. Each thread sums the gradients of its own range over
+  all rows of the batch, in row order, and updates its own range. No partial sums of
+  different threads are added up, so the rounding is that of the serial loop, and
+  the gradient buffers exist once, not once per thread.
 
-Parallelism therefore only acts when `batch_size > 1` (a `batch_size=1` batch is
-a single row/chunk). The contract:
+Training is therefore parallel only when `batch_size > 1`. A batch that is too small
+to pay for waking the threads (about 0.2 ms of serial work) runs serially.
 
-- **`n_jobs=1` is the canonical serial path** and is bit-identical to the NumPy
-  reference;
-- **`n_jobs>1` is reproducible for a fixed `n_jobs`** (contiguous chunking +
-  fixed-order reduction), differing from `n_jobs=1` only in floating-point
-  summation order (parity-tested to a loose tolerance);
-- different `n_jobs` values may differ at that tolerance.
+With `batch_size=1`, a row whose columns are distinct updates the parameters in
+place, without the gradient buffers of a batch. The gradient of each coordinate then
+depends only on its own old value, the loss gradient and the row's factor sums, so
+this is the same update.
 
-FM binary and FFM parallelize; multiclass-softmax FM trains serially in v0.2
-(`n_jobs` is accepted but ignored for it).
+Prediction splits the rows over `n_jobs` threads, which does not change it either.
+
+The Rust kernels match the NumPy reference to the tolerance in
+`tests/test_rust_train_parity.py`, not to the last bit: they sum products in four
+lanes so that the loops can use vector instructions.
+
+A forked child of a process that already used the threads runs serially, because the
+threads do not survive a fork.

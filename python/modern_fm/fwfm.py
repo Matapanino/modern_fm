@@ -8,8 +8,8 @@ factors `V (n, k)` plus one learned scalar weight per field pair,
 
 `R` initializes to ones, so a fresh FwFM is exactly a plain FM. Binary
 (logistic) and multiclass (softmax, one FwFM per class) classification through
-`_backend` with mini-batch `batch_size`; training is serial in v0.5 (`n_jobs`
-is accepted for API symmetry but does not parallelize FwFM). Early stopping,
+`_backend` with mini-batch `batch_size` and `n_jobs` threads per mini-batch.
+Early stopping,
 `partial_fit` / `warm_start`, save/load, and all four optimizers work exactly
 as for `FFMClassifier`; the optimizer-state hand-off (four parameter groups)
 round-trips through the Rust kernel.
@@ -17,8 +17,10 @@ round-trips through the Rust kernel.
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import numpy as np
-from sklearn.base import ClassifierMixin
+from sklearn.base import ClassifierMixin, RegressorMixin
 from sklearn.utils.multiclass import check_classification_targets, unique_labels
 from sklearn.utils.validation import check_consistent_length, column_or_1d
 
@@ -26,10 +28,18 @@ from . import _backend, _inspect
 from ._base import check_is_fitted
 from ._early_stop import (
     classification_eval_set,
+    fit_epochs,
+    regression_eval_set,
+    regression_metric,
     run_epochs,
     split_indices,
 )
-from ._partial import make_opt_state_fwfm, partial_fit_classes, warm_resume_fwfm
+from ._partial import (
+    check_incremental,
+    make_opt_state_fwfm,
+    partial_fit_classes,
+    warm_resume_fwfm,
+)
 from ._reference_train import (
     init_fwfm_multiclass_params,
     init_fwfm_params,
@@ -40,13 +50,15 @@ from ._reference_train import (
 from .ffm import _FFMBase
 from .fm import (
     _check_n_top,
+    _check_sample_weight,
     _check_X,
     _combine_weights,
+    _resolve_n_jobs,
     _select_class_slice,
     _smooth,
     _validate_X,
 )
-from .losses import logistic_loss, sigmoid, softmax, softmax_loss
+from .losses import logistic_loss, sigmoid, softmax, softmax_loss, squared_loss
 
 
 class _FwFMBase(_FFMBase):
@@ -88,7 +100,7 @@ class _FwFMBase(_FFMBase):
             row_orders=row_orders, beta_1=self.beta_1, beta_2=self.beta_2,
             epsilon=self.epsilon, ftrl_beta=self.ftrl_beta,
             batch_size=self.batch_size, sample_weight=sample_weight,
-            backend=self.backend,
+            backend=self.backend, n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def _fit_core(self, X, y, loss, sample_weight=None):
@@ -104,13 +116,14 @@ class _FwFMBase(_FFMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V, R = _backend.fwfm_fit(
+        w0, w, V, R = fit_epochs(
+            _backend.fwfm_fit, self.average,
             X, y, self.field_ids_, params, loss=loss,
             **self._backend_common(sample_weight, row_orders), **opt,
         )
         return self._store_fitted(w0, w, V, R, n_features, self.max_iter, multiclass=False)
 
-    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val):
+    def _fit_es(self, X, y_train, y_eval, loss, sample_weight, eval_val, eval_metric=None):
         """Epoch-by-epoch FwFM fit with early stopping (mirrors `_FFMBase._fit_es`;
         the four-group optimizer state round-trips through the Rust kernel)."""
         n_rows, n_features = X.shape
@@ -124,7 +137,7 @@ class _FwFMBase(_FFMBase):
             X_tr, y_tr, sw_tr = X, y_train, sample_weight
             X_val, y_val = eval_val
         n_tr = X_tr.shape[0]
-        resumed = warm_resume_fwfm(self)
+        resumed = warm_resume_fwfm(self, isolated=loss == "squared")
         if resumed is None:
             init = init_fwfm_params(
                 rng, n_features, self.n_fields_, self.n_factors, self.init_scale
@@ -149,7 +162,9 @@ class _FwFMBase(_FFMBase):
             adam_state = new_adam_state_fwfm(*init) if is_adam else None
             ftrl_state = new_ftrl_state_fwfm(*init) if is_ftrl else None
         work = list(init)
-        metric = logistic_loss  # FwFMClassifier is logistic/softmax only
+        metric = logistic_loss if loss == "logistic" else squared_loss
+        if eval_metric is not None:
+            metric = eval_metric
 
         def train_epoch(e):
             work[0], work[1], work[2], work[3] = _backend.fwfm_fit(
@@ -160,17 +175,22 @@ class _FwFMBase(_FFMBase):
 
         def evaluate():
             scores = _backend.fwfm_predict(
-                X_val, self.field_ids_, work[0], work[1], work[2], work[3]
+                X_val, self.field_ids_, work[0], work[1], work[2], work[3],
+                n_jobs=_resolve_n_jobs(self.n_jobs),
             )
             return metric(y_val, scores)
 
         def snapshot():
-            return (work[0], work[1].copy(), work[2].copy(), work[3].copy())
+            state_copy = deepcopy(opt) if loss == "squared" else None
+            return work[0], work[1].copy(), work[2].copy(), work[3].copy(), state_copy
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
-        w0, w, V, R = best
+        w0, w, V, R, best_state = best
+        if best_state is not None:
+            self._opt_state = best_state
         return self._store_fitted(w0, w, V, R, n_features, n_iter, multiclass=False)
 
     def _advance_one_epoch(self, X, y, loss, sample_weight, *, multiclass, first_call, n_classes):
@@ -244,6 +264,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.loss = loss
@@ -272,6 +293,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, field_ids=None, sample_weight=None, eval_set=None):
         self._validate_common()
@@ -317,6 +339,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         """Incremental fit on a chunk: one pass in natural row order, continuing the
         optimizer state (see FFMClassifier.partial_fit and docs/api_design.md)."""
         self._validate_common()
+        check_incremental(self)
         if self.loss not in ("logistic", "softmax"):
             raise ValueError(f"unknown loss {self.loss!r} for FwFMClassifier")
         if isinstance(self.class_weight, str) and self.class_weight == "balanced":
@@ -364,7 +387,8 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V, R = _backend.fwfm_fit_multiclass(
+        w0, w, V, R = fit_epochs(
+            _backend.fwfm_fit_multiclass, self.average,
             X, y_idx, field_ids, params, label_smoothing=self.label_smoothing,
             **self._backend_common(sw, row_orders), **opt,
         )
@@ -426,7 +450,7 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
                 [
                     _backend.fwfm_predict(
                         X_val, self.field_ids_, float(work[0][c]), work[1][c], work[2][c],
-                        work[3][c],
+                        work[3][c], n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(n_classes)
                 ]
@@ -437,7 +461,8 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
             return (work[0].copy(), work[1].copy(), work[2].copy(), work[3].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, R = best
         return self._store_fitted(w0, w, V, R, n_features, n_iter, multiclass=True)
@@ -450,13 +475,14 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
                 [
                     _backend.fwfm_predict(
                         X, self.field_ids_, float(self.w0_[c]), self.w_[c], self.V_[c],
-                        self.r_[c], backend=self.backend,
+                        self.r_[c], backend=self.backend, n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(self.V_.shape[0])
                 ]
             )
         return _backend.fwfm_predict(
-            X, self.field_ids_, self.w0_, self.w_, self.V_, self.r_, backend=self.backend
+            X, self.field_ids_, self.w0_, self.w_, self.V_, self.r_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
 
     def predict_proba(self, X):
@@ -471,3 +497,112 @@ class FwFMClassifier(ClassifierMixin, _FwFMBase):
         if scores.ndim == 1:
             return self.classes_[(scores >= 0.0).astype(int)]
         return self.classes_[np.argmax(scores, axis=1)]
+
+
+class FwFMRegressor(RegressorMixin, _FwFMBase):
+    """Field-weighted Factorization Machine regressor (squared loss), the regression
+    counterpart to `FwFMClassifier`. See docs/math_spec_fwfm.md and docs/api_design.md."""
+
+    def __init__(
+        self,
+        n_factors=8,
+        optimizer="adagrad",
+        learning_rate=0.05,
+        beta_1=0.9,
+        beta_2=0.999,
+        epsilon=1e-8,
+        max_iter=50,
+        batch_size=1,
+        l2_linear=1e-5,
+        l2_factors=1e-5,
+        init_scale=0.01,
+        early_stopping=False,
+        validation_fraction=0.1,
+        patience=10,
+        min_delta=0.0,
+        warm_start=False,
+        dtype="float32",
+        backend="rust_cpu",
+        random_state=None,
+        n_jobs=-1,
+        verbose=0,
+        l1_linear=0.0,
+        l1_factors=0.0,
+        ftrl_beta=1.0,
+        average=False,
+    ):
+        self.n_factors = n_factors
+        self.optimizer = optimizer
+        self.learning_rate = learning_rate
+        self.beta_1 = beta_1
+        self.beta_2 = beta_2
+        self.epsilon = epsilon
+        self.max_iter = max_iter
+        self.batch_size = batch_size
+        self.l2_linear = l2_linear
+        self.l2_factors = l2_factors
+        self.init_scale = init_scale
+        self.early_stopping = early_stopping
+        self.validation_fraction = validation_fraction
+        self.patience = patience
+        self.min_delta = min_delta
+        self.warm_start = warm_start
+        self.dtype = dtype
+        self.backend = backend
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+        self.verbose = verbose
+        self.l1_linear = l1_linear
+        self.l1_factors = l1_factors
+        self.ftrl_beta = ftrl_beta
+        self.average = average
+
+    def fit(
+        self, X, y, field_ids=None, sample_weight=None, eval_set=None, *, eval_metric=None
+    ):
+        """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
+        for early stopping only. The default is half mean squared error.
+        """
+        metric = regression_metric(eval_metric, self.early_stopping or eval_set is not None)
+        self._validate_common()
+        X = _validate_X(self, X, reset=True)
+        n_rows, n_features = X.shape
+        field_ids = self._set_field_ids(field_ids, n_features)
+        sw = _check_sample_weight(sample_weight, n_rows)
+        y = column_or_1d(y, warn=True).astype(np.float64)
+        check_consistent_length(X, y)
+        if not np.all(np.isfinite(y)):
+            raise ValueError("y contains NaN or infinity")
+        if self.early_stopping or eval_set is not None:
+            eval_val = None
+            if eval_set is not None:
+                Xv, yv = regression_eval_set(eval_set)
+                eval_val = (_validate_X(self, Xv, reset=False), yv)
+            return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
+        return self._fit_core(X, y, "squared", sample_weight=sw)
+
+    def partial_fit(self, X, y, field_ids=None, sample_weight=None):
+        """Incremental fit on a chunk: one pass in natural row order, continuing the
+        optimizer state. ``field_ids`` is set on the first call and validated
+        thereafter. See docs/api_design.md."""
+        self._validate_common()
+        check_incremental(self)
+        first_call = not hasattr(self, "n_features_in_")
+        X = _validate_X(self, X, reset=first_call)
+        self._partial_field_ids(field_ids, X.shape[1], first_call)
+        sw = _check_sample_weight(sample_weight, X.shape[0])
+        y = column_or_1d(y, warn=True).astype(np.float64)
+        check_consistent_length(X, y)
+        if not np.all(np.isfinite(y)):
+            raise ValueError("y contains NaN or infinity")
+        return self._advance_one_epoch(
+            X, y, "squared", sw, multiclass=False, first_call=first_call, n_classes=None
+        )
+
+    def predict(self, X):
+        check_is_fitted(self)
+        X = _validate_X(self, X, reset=False)
+        return _backend.fwfm_predict(
+            X, self.field_ids_, self.w0_, self.w_, self.V_, self.r_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
+        )

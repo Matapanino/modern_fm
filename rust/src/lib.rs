@@ -21,8 +21,9 @@ mod ffm;
 mod fm;
 mod fwfm;
 mod optimizer;
+mod train;
 
-use data::CsrView;
+use data::{CsrView, Rows};
 use optimizer::{
     AdamStateMut, FtrlStateMut, GroupStateMut, Loss, McGroupState, McState, Optimizer,
 };
@@ -183,12 +184,15 @@ fn check_w_v_fm(n_features: usize, w: &[f64], v_shape: &[usize]) -> PyResult<()>
 }
 
 #[pyfunction]
+#[pyo3(signature = (x, w0, w, v, n_jobs=1))]
+#[allow(clippy::too_many_arguments)]
 fn fm_predict_fast_dense<'py>(
     py: Python<'py>,
     x: PyReadonlyArray2<'py, f64>,
     w0: f64,
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray2<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (n_rows, n_features) = (x.shape()[0], x.shape()[1]);
     let k = v.shape()[1];
@@ -196,11 +200,12 @@ fn fm_predict_fast_dense<'py>(
     let w = w.as_slice()?;
     check_w_v_fm(n_features, w, v.shape())?;
     let v = v.as_slice()?;
-    let out = py.allow_threads(|| fm::predict_dense(x, n_rows, n_features, w0, w, v, k));
+    let out = py.allow_threads(|| fm::predict(&Rows::Dense { x, n_features }, n_rows, w0, w, v, k, n_jobs));
     Ok(out.into_pyarray(py))
 }
 
 #[pyfunction]
+#[pyo3(signature = (indptr, indices, data, n_features, w0, w, v, n_jobs=1))]
 #[allow(clippy::too_many_arguments)]
 fn fm_predict_fast_csr<'py>(
     py: Python<'py>,
@@ -211,6 +216,7 @@ fn fm_predict_fast_csr<'py>(
     w0: f64,
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray2<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let k = v.shape()[1];
     let (indptr, indices, data) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
@@ -219,12 +225,14 @@ fn fm_predict_fast_csr<'py>(
     let v = v.as_slice()?;
     let out = py.allow_threads(|| -> Result<Vec<f64>, String> {
         let csr = CsrView::new(indptr, indices, data, n_features)?;
-        Ok(fm::predict_csr(&csr, w0, w, v, k))
+        Ok(fm::predict(&Rows::Csr(&csr), csr.n_rows(), w0, w, v, k, n_jobs))
     });
     Ok(out.map_err(val_err)?.into_pyarray(py))
 }
 
 #[pyfunction]
+#[pyo3(signature = (x, field_ids, w0, w, v, n_jobs=1))]
+#[allow(clippy::too_many_arguments)]
 fn ffm_predict_dense<'py>(
     py: Python<'py>,
     x: PyReadonlyArray2<'py, f64>,
@@ -232,6 +240,7 @@ fn ffm_predict_dense<'py>(
     w0: f64,
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray3<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (n_rows, n_features) = (x.shape()[0], x.shape()[1]);
     let (n_fields, k) = (v.shape()[1], v.shape()[2]);
@@ -242,12 +251,14 @@ fn ffm_predict_dense<'py>(
     data::check_field_ids(field_ids, n_features, n_fields).map_err(val_err)?;
     let v = v.as_slice()?;
     let out = py.allow_threads(|| {
-        ffm::predict_dense(x, n_rows, n_features, field_ids, w0, w, v, n_fields, k)
+        let rows = Rows::Dense { x, n_features };
+        ffm::predict(&rows, n_rows, field_ids, w0, w, v, n_fields, k, n_jobs)
     });
     Ok(out.into_pyarray(py))
 }
 
 #[pyfunction]
+#[pyo3(signature = (indptr, indices, data, n_features, field_ids, w0, w, v, n_jobs=1))]
 #[allow(clippy::too_many_arguments)]
 fn ffm_predict_csr<'py>(
     py: Python<'py>,
@@ -259,6 +270,7 @@ fn ffm_predict_csr<'py>(
     w0: f64,
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray3<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (n_fields, k) = (v.shape()[1], v.shape()[2]);
     let (indptr, indices, data_s) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
@@ -269,7 +281,8 @@ fn ffm_predict_csr<'py>(
     let v = v.as_slice()?;
     let out = py.allow_threads(|| -> Result<Vec<f64>, String> {
         let csr = CsrView::new(indptr, indices, data_s, n_features)?;
-        Ok(ffm::predict_csr(&csr, field_ids, w0, w, v, n_fields, k))
+        let rows = Rows::Csr(&csr);
+        Ok(ffm::predict(&rows, csr.n_rows(), field_ids, w0, w, v, n_fields, k, n_jobs))
     });
     Ok(out.map_err(val_err)?.into_pyarray(py))
 }
@@ -450,7 +463,7 @@ fn fm_fit_csr<'py>(
 #[pyo3(signature = (
     indptr, indices, data, n_features, y, sample_weight, w0, w, v,
     optimizer, learning_rate, l2_linear, l2_factors, label_smoothing, beta_1, beta_2,
-    epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+    epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
     state=None, adam_state=None, ftrl_state=None, use_cuda=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +488,7 @@ fn fm_fit_multiclass_csr<'py>(
     epsilon: f64,
     row_orders: PyReadonlyArray2<'py, i64>,
     batch_size: usize,
+    n_jobs: usize,
     l1_linear: f64,
     l1_factors: f64,
     ftrl_beta: f64,
@@ -516,7 +530,7 @@ fn fm_fit_multiclass_csr<'py>(
     let (ext_state, ext_adam, ext_ftrl) = (state.is_some(), adam_state.is_some(), ftrl_state.is_some());
     let (need_adam, need_ftrl) = (adam_on && !ext_adam, ftrl_on && !ext_ftrl);
     // Local fallbacks: AdaGrad accumulators are always full-size; the w0-level
-    // Adam/FTRL arrays are always (C,) (class_views indexes them); the large
+    // Adam/FTRL arrays are always (C,); the large
     // per-coordinate arrays are allocated only for the active optimizer.
     let mut lacc_w0 = local_state(!ext_state, n_classes);
     let mut lacc_w = local_state(!ext_state, n_classes * n_features);
@@ -619,9 +633,9 @@ fn fm_fit_multiclass_csr<'py>(
             );
         } else {
             fm::fit_multiclass_csr(
-                &csr, y_s, sw_s, w0_s, w_s, v_s, st, n_classes, n_features, k, opt, learning_rate,
+                &csr, y_s, sw_s, w0_s, w_s, v_s, st, n_features, k, opt, learning_rate,
                 l1_linear, l2_linear, l1_factors, l2_factors, label_smoothing, ro_shape[1],
-                batch_size, ro,
+                batch_size, n_jobs.max(1), ro,
             );
         }
         Ok(())
@@ -801,7 +815,7 @@ fn ffm_fit_csr<'py>(
 #[pyo3(signature = (
     indptr, indices, data, n_features, y, sample_weight, field_ids, w0, w, v,
     optimizer, learning_rate, l2_linear, l2_factors, label_smoothing, beta_1, beta_2,
-    epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+    epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
     state=None, adam_state=None, ftrl_state=None, use_cuda=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -827,6 +841,7 @@ fn ffm_fit_multiclass_csr<'py>(
     epsilon: f64,
     row_orders: PyReadonlyArray2<'py, i64>,
     batch_size: usize,
+    n_jobs: usize,
     l1_linear: f64,
     l1_factors: f64,
     ftrl_beta: f64,
@@ -970,9 +985,9 @@ fn ffm_fit_multiclass_csr<'py>(
             );
         } else {
             ffm::fit_multiclass_csr(
-                &csr, y_s, sw_s, field_ids_s, w0_s, w_s, v_s, st, n_classes, n_features, n_fields,
+                &csr, y_s, sw_s, field_ids_s, w0_s, w_s, v_s, st, n_features, n_fields,
                 k, opt, learning_rate, l1_linear, l2_linear, l1_factors, l2_factors,
-                label_smoothing, ro_shape[1], batch_size, ro,
+                label_smoothing, ro_shape[1], batch_size, n_jobs.max(1), ro,
             );
         }
         Ok(())
@@ -983,6 +998,7 @@ fn ffm_fit_multiclass_csr<'py>(
 /// FwFM prediction over a dense matrix (docs/math_spec_fwfm.md); `v` is
 /// FM-shaped (n_features, k), `r` is (n_fields, n_fields), upper triangle used.
 #[pyfunction]
+#[pyo3(signature = (x, field_ids, w0, w, v, r, n_jobs=1))]
 #[allow(clippy::too_many_arguments)]
 fn fwfm_predict_dense<'py>(
     py: Python<'py>,
@@ -992,6 +1008,7 @@ fn fwfm_predict_dense<'py>(
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray2<'py, f64>,
     r: PyReadonlyArray2<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (n_rows, n_features) = (x.shape()[0], x.shape()[1]);
     let k = v.shape()[1];
@@ -1007,13 +1024,15 @@ fn fwfm_predict_dense<'py>(
     let v = v.as_slice()?;
     let r = r.as_slice()?;
     let out = py.allow_threads(|| {
-        fwfm::predict_dense(x, n_rows, n_features, field_ids, w0, w, v, r, n_fields, k)
+        let rows = Rows::Dense { x, n_features };
+        fwfm::predict(&rows, n_rows, field_ids, w0, w, v, r, n_fields, k, n_jobs)
     });
     Ok(out.into_pyarray(py))
 }
 
 /// FwFM prediction over a CSR matrix; see fwfm_predict_dense.
 #[pyfunction]
+#[pyo3(signature = (indptr, indices, data, n_features, field_ids, w0, w, v, r, n_jobs=1))]
 #[allow(clippy::too_many_arguments)]
 fn fwfm_predict_csr<'py>(
     py: Python<'py>,
@@ -1026,6 +1045,7 @@ fn fwfm_predict_csr<'py>(
     w: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray2<'py, f64>,
     r: PyReadonlyArray2<'py, f64>,
+    n_jobs: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let k = v.shape()[1];
     let n_fields = r.shape()[0];
@@ -1041,7 +1061,8 @@ fn fwfm_predict_csr<'py>(
     let r = r.as_slice()?;
     let out = py.allow_threads(|| -> Result<Vec<f64>, String> {
         let csr = CsrView::new(indptr_s, indices_s, data_s, n_features)?;
-        Ok(fwfm::predict_csr(&csr, field_ids, w0, w, v, r, n_fields, k))
+        let rows = Rows::Csr(&csr);
+        Ok(fwfm::predict(&rows, csr.n_rows(), field_ids, w0, w, v, r, n_fields, k, n_jobs))
     });
     Ok(out.map_err(val_err)?.into_pyarray(py))
 }
@@ -1056,7 +1077,7 @@ fn fwfm_predict_csr<'py>(
 #[pyo3(signature = (
     indptr, indices, data, n_features, y, sample_weight, field_ids, w0, acc_w0, w, v, r,
     acc_w, acc_v, acc_r, loss, optimizer, learning_rate, l2_linear, l2_factors, beta_1,
-    beta_2, epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+    beta_2, epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
     adam_state=None, ftrl_state=None, use_cuda=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1087,6 +1108,7 @@ fn fwfm_fit_csr<'py>(
     epsilon: f64,
     row_orders: PyReadonlyArray2<'py, i64>,
     batch_size: usize,
+    n_jobs: usize,
     l1_linear: f64,
     l1_factors: f64,
     ftrl_beta: f64,
@@ -1232,7 +1254,7 @@ fn fwfm_fit_csr<'py>(
                 &csr, y_s, sw_s, field_ids_s, &mut w0, w_s, v_s, r_s, &mut acc_w0, acc_w_s,
                 acc_v_s, adam_view, ftrl_view, r_view, n_fields, k, loss, opt,
                 learning_rate, l1_linear, l2_linear, l1_factors, l2_factors,
-                ro_shape[1], batch_size, ro,
+                ro_shape[1], batch_size, n_jobs.max(1), ro,
             );
         }
         Ok((w0, acc_w0))
@@ -1250,7 +1272,7 @@ fn fwfm_fit_csr<'py>(
 #[pyo3(signature = (
     indptr, indices, data, n_features, y, sample_weight, field_ids, w0, w, v, r,
     optimizer, learning_rate, l2_linear, l2_factors, label_smoothing, beta_1, beta_2,
-    epsilon, row_orders, batch_size, l1_linear, l1_factors, ftrl_beta,
+    epsilon, row_orders, batch_size, n_jobs, l1_linear, l1_factors, ftrl_beta,
     state=None, adam_state=None, ftrl_state=None, use_cuda=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1277,6 +1299,7 @@ fn fwfm_fit_multiclass_csr<'py>(
     epsilon: f64,
     row_orders: PyReadonlyArray2<'py, i64>,
     batch_size: usize,
+    n_jobs: usize,
     l1_linear: f64,
     l1_factors: f64,
     ftrl_beta: f64,
@@ -1455,9 +1478,9 @@ fn fwfm_fit_multiclass_csr<'py>(
         } else {
             fwfm::fit_multiclass_csr(
                 &csr, y_s, sw_s, field_ids_s, w0_s, w_s, v_s, r_s, st, rst,
-                n_classes, n_features, n_fields, k, opt, learning_rate,
+                n_features, n_fields, k, opt, learning_rate,
                 l1_linear, l2_linear, l1_factors, l2_factors, label_smoothing,
-                ro_shape[1], batch_size, ro,
+                ro_shape[1], batch_size, n_jobs.max(1), ro,
             );
         }
         Ok(())

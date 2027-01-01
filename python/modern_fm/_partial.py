@@ -6,8 +6,8 @@ continuing the persistent optimizer state stored on the estimator as
 from ``check_is_fitted`` and ``save_model`` yet still pickles via ``__dict__``).
 N sequential ``partial_fit`` calls therefore equal one ``fit`` over the
 concatenated data under a matched schedule — exact for ``batch_size=1`` (or chunk
-lengths that are multiples of ``batch_size``) with ``n_jobs=1``. See
-docs/api_design.md and docs/roadmap.md.
+lengths that are multiples of ``batch_size``). See docs/api_design.md and
+docs/roadmap.md.
 """
 
 from __future__ import annotations
@@ -54,6 +54,12 @@ def make_opt_state_fwfm(optimizer, w0, w, V, R):
     return {"state": [z(w0), z(w), z(V), z(R)]}
 
 
+def check_incremental(estimator):
+    """A stream of chunks has no epochs to average over."""
+    if estimator.average:
+        raise ValueError("partial_fit does not support average=True")
+
+
 def partial_fit_classes(estimator, y, classes):
     """scikit-learn's first-call ``classes`` convention for incremental classifiers.
 
@@ -93,7 +99,7 @@ def warm_resume(estimator, *, isolated=False):
     return None
 
 
-def warm_resume_fwfm(estimator):
+def warm_resume_fwfm(estimator, *, isolated=False):
     """`warm_resume` for FwFM estimators (four parameter groups incl. `r_`)."""
     if estimator.warm_start and hasattr(estimator, "w0_"):
         multiclass = np.ndim(estimator.w0_) > 0
@@ -104,6 +110,8 @@ def warm_resume_fwfm(estimator):
         opt = getattr(estimator, "_opt_state", None)
         if opt is None:
             opt = make_opt_state_fwfm(estimator.optimizer, w0, w, V, R)
+        if isolated:
+            return (w0, w, V, R), deepcopy(opt)
         estimator._opt_state = opt
         return (w0, w, V, R), opt
     estimator._opt_state = None

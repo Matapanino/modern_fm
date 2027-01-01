@@ -43,6 +43,8 @@ model = FMClassifier(
     random_state=None,
     n_jobs=-1,
     verbose=0,
+    average=False,            # True: mean of the per-epoch parameters, later epochs
+                              # weigh more (optimization_spec.md, "Averaging")
 )
 
 model.fit(X, y, sample_weight=None, eval_set=None)
@@ -56,9 +58,16 @@ FMClassifier.load_model(path)
 `FMRegressor` is identical minus `loss`/`class_weight`/`label_smoothing`/
 `predict_proba`/`decision_function` (loss is squared error).
 
-### Regression validation for FM and FFM
+### The unit of the target
 
-Both regressors accept the keyword-only `eval_metric` in `fit`. With an explicit
+The step size of the optimizers does not grow with the target. A target with a large
+mean or spread, such as a price, is therefore learned slowly or not at all.
+Fit `(y - mean) / scale` instead, pass the target of `eval_set` in the same unit, and
+turn the predictions back with `mean + scale * model.predict(X)`.
+
+### Regression validation
+
+All regressors accept the keyword-only `eval_metric` in `fit`. With an explicit
 `eval_set` or `early_stopping=True`, a callable receives two one-dimensional
 arrays `(y_true, y_pred)` each epoch. Return a finite real scalar to minimize.
 For example, use `eval_metric=mean_absolute_error` from `sklearn.metrics`.
@@ -110,7 +119,7 @@ calls do not take field_ids.
 `fit(X, y, field_ids=…)` takes the same field mapping and stores `field_ids_` /
 `n_fields_`; `predict(X)` returns the raw FFM score (squared-error loss).
 
-## FwFMClassifier
+## FwFMClassifier / FwFMRegressor
 
 Field-weighted FM (docs/math_spec_fwfm.md): FM-shaped factors `V (n, k)` plus
 one learned scalar weight per field pair, `r_ (n_fields, n_fields)` (upper
@@ -127,11 +136,13 @@ model.predict_proba(X)
 
 The constructor, `fit(X, y, field_ids=…)`, binary/softmax dispatch,
 early stopping / `eval_set`, `partial_fit(classes=…, field_ids=…)` and
-`warm_start` all mirror `FFMClassifier`. Differences: training is serial in
-v0.5 (`n_jobs` is accepted but does not parallelize FwFM), and there is one
-extra learned attribute `r_` — `(n_fields, n_fields)` binary,
+`warm_start` all mirror `FFMClassifier`. Difference: there is one extra learned
+attribute `r_` — `(n_fields, n_fields)` binary,
 `(n_classes, n_fields, n_fields)` multiclass — regularized by
 `l2_factors` / `l1_factors`.
+
+`FwFMRegressor` is the squared-loss counterpart, as `FFMRegressor` is to
+`FFMClassifier`.
 
 ## BiInteractionPooling (feature transform)
 
@@ -178,7 +189,19 @@ enc.categories_, enc.n_features_out_, enc.n_fields_
 One-hot encodes integer categorical columns to CSR while tracking the field
 of every output column — the natural `field_ids` source for FFM/FwFM. At
 `transform`, categories unseen during `fit` either contribute no active
-column (`handle_unknown="ignore"`, the default) or raise (`"error"`).
+column (`handle_unknown="ignore"`, the default) or raise (`"error"`). In an object
+column, `None` and NaN are one category.
+
+```python
+enc = CategoricalEncoder(numeric_features=[0, 3], n_knots=16)
+```
+
+An FM fed a raw number can only learn a straight line from it. `numeric_features` names
+the columns that hold numbers; each becomes one field of `n_knots` columns at the
+quantiles of the training values (`enc.knots_`), plus one column that marks a missing
+value. Where one frequent value takes several quantiles, other values fill up the rest. A value
+between two knots activates both, with weights that interpolate linearly, so the model
+learns a piecewise linear curve. Values beyond the outer knots count as the nearest one.
 
 ```python
 X, y, field_ids = load_libffm(path)        # libffm text -> (CSR, y, field_ids)
@@ -187,7 +210,7 @@ dump_libffm(path, X, y, field_ids)         # round-trips
 
 ## Partial fit / warm start (incremental & streaming training)
 
-All five estimators support incremental training:
+All estimators support incremental training, except with `average=True`:
 
 ```python
 model.partial_fit(X, y, classes=None, sample_weight=None)                  # FM*
@@ -204,10 +227,9 @@ model.partial_fit(X, y, classes=None, field_ids=None, sample_weight=None)  # FFM
   `class_weight="balanced"` is not supported by `partial_fit` (it cannot be computed
   from a stream).
 - **Exactness contract.** N sequential `partial_fit` calls over consecutive chunks
-  equal one `partial_fit` over the concatenation, bit-for-bit, given `dtype="float64"`,
-  `n_jobs=1`, and `batch_size=1` (or chunk lengths that are multiples of
-  `batch_size`). `dtype="float32"` truncates parameters between calls and `n_jobs>1`
-  reorders float sums, so both relax bit-exactness.
+  equal one `partial_fit` over the concatenation, bit-for-bit, given `dtype="float64"`
+  and `batch_size=1` (or chunk lengths that are multiples of `batch_size`).
+  `dtype="float32"` truncates parameters between calls, which relaxes bit-exactness.
 - `n_iter_` accumulates the number of passes across calls.
 
 `warm_start=True` makes `fit` resume from the current `w0_`/`w_`/`V_` (and the

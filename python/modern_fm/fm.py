@@ -3,10 +3,9 @@
 Binary classification (logistic loss), multiclass classification (softmax loss),
 and regression (squared loss), trained through `_backend` (Rust when built, NumPy
 reference otherwise). Configurable `batch_size` (mini-batch gradient averaging;
-batch_size=1 is per-row SGD) and `n_jobs` rayon row-parallelism (binary/regression;
-multiclass is serial in v0.2). Supports class_weight, sample_weight,
-label_smoothing, early stopping/eval_set, and save/load. Training always runs in
-float64; learned attributes are stored in the requested `dtype`.
+batch_size=1 is per-row SGD) and `n_jobs` threads per mini-batch. Supports
+class_weight, sample_weight, label_smoothing, early stopping/eval_set, and
+save/load. Training always runs in float64; learned attributes are stored in the requested `dtype`.
 
 Optimizers: SGD, AdaGrad, Adam ("adam", with beta_1/beta_2/epsilon), and
 FTRL-Proximal ("ftrl", with l1_linear/l1_factors/ftrl_beta; L1 yields exact zeros).
@@ -32,12 +31,13 @@ from . import _backend, _inspect
 from ._base import ModelIOMixin, check_is_fitted
 from ._early_stop import (
     classification_eval_set,
+    fit_epochs,
     regression_eval_set,
     regression_metric,
     run_epochs,
     split_indices,
 )
-from ._partial import make_opt_state, partial_fit_classes, warm_resume
+from ._partial import check_incremental, make_opt_state, partial_fit_classes, warm_resume
 from ._reference_train import (
     OPTIMIZERS,
     init_fm_multiclass_params,
@@ -175,8 +175,7 @@ def _smooth(y01, label_smoothing):
 def _resolve_n_jobs(n_jobs):
     """Rust thread count: -1 -> all cores, otherwise a positive integer.
 
-    n_jobs=1 is the serial, bit-reproducible path; n_jobs>1 splits each batch
-    across threads (reproducible for a fixed thread count, see optimization_spec.md).
+    It does not change the result (optimization_spec.md, "Parallelism").
     """
     if n_jobs == -1:
         return os.cpu_count() or 1
@@ -209,6 +208,8 @@ def _check_n_top(n_top):
 
 
 class _FMBase(BaseEstimator, ModelIOMixin):
+    average = False  # for models pickled before it existed
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.sparse = True
@@ -256,7 +257,8 @@ class _FMBase(BaseEstimator, ModelIOMixin):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.fm_fit(
+        w0, w, V = fit_epochs(
+            _backend.fm_fit, self.average,
             X, y, params,
             loss=loss,
             optimizer=self.optimizer,
@@ -335,21 +337,26 @@ class _FMBase(BaseEstimator, ModelIOMixin):
                 X_tr, y_tr, (work[0], work[1], work[2]), loss=loss, optimizer=self.optimizer,
                 learning_rate=self.learning_rate, l2_linear=self.l2_linear,
                 l2_factors=self.l2_factors, l1_linear=self.l1_linear, l1_factors=self.l1_factors,
-                row_orders=row_orders[e : e + 1], ftrl_beta=self.ftrl_beta,
+                row_orders=row_orders[e : e + 1], beta_1=self.beta_1, beta_2=self.beta_2,
+                epsilon=self.epsilon, ftrl_beta=self.ftrl_beta,
                 batch_size=self.batch_size, n_jobs=_resolve_n_jobs(self.n_jobs),
                 sample_weight=sw_tr, state=state, adam_state=adam_state, ftrl_state=ftrl_state,
                 backend=self.backend,
             )
 
         def evaluate():
-            return metric(y_val, _backend.fm_predict_fast(X_val, work[0], work[1], work[2]))
+            scores = _backend.fm_predict_fast(
+                X_val, work[0], work[1], work[2], n_jobs=_resolve_n_jobs(self.n_jobs)
+            )
+            return metric(y_val, scores)
 
         def snapshot():
             state_copy = deepcopy(opt) if loss == "squared" else None
             return work[0], work[1].copy(), work[2].copy(), state_copy
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V, best_state = best
         if best_state is not None:
@@ -365,7 +372,10 @@ class _FMBase(BaseEstimator, ModelIOMixin):
     def _raw_scores(self, X):
         check_is_fitted(self)
         X = _validate_X(self, X, reset=False)
-        return _backend.fm_predict_fast(X, self.w0_, self.w_, self.V_, backend=self.backend)
+        return _backend.fm_predict_fast(
+            X, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
+        )
 
     def bi_interaction(self, X):
         """Bi-interaction pooled features from the fitted factors: the k-dim
@@ -411,6 +421,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             l1_linear=self.l1_linear, l1_factors=self.l1_factors, row_orders=row_orders,
             beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sample_weight,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
         )
         if multiclass:
             w0, w, V = _backend.fm_fit_multiclass(
@@ -420,8 +431,7 @@ class _FMBase(BaseEstimator, ModelIOMixin):
             self.w0_ = w0.astype(out_dtype)
         else:
             w0, w, V = _backend.fm_fit(
-                X, y, (w0, w, V), loss=loss, n_jobs=_resolve_n_jobs(self.n_jobs),
-                backend=self.backend, **common, **self._opt_state,
+                X, y, (w0, w, V), loss=loss, backend=self.backend, **common, **self._opt_state,
             )
             self.w0_ = float(w0)
         self.w_ = w.astype(out_dtype)
@@ -465,6 +475,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.loss = loss
@@ -493,6 +504,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, sample_weight=None, eval_set=None):
         self._validate_common()
@@ -535,6 +547,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
         optimizer state. Pass ``classes`` (all labels) on the first call (sklearn
         convention); binary-vs-multiclass is frozen then. See docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         if self.loss not in ("logistic", "softmax"):
             raise ValueError(f"unknown loss {self.loss!r} for FMClassifier")
         if isinstance(self.class_weight, str) and self.class_weight == "balanced":
@@ -580,7 +593,8 @@ class FMClassifier(ClassifierMixin, _FMBase):
         else:
             params, opt = resumed
         row_orders = make_row_orders(rng, n_rows, self.max_iter)
-        w0, w, V = _backend.fm_fit_multiclass(
+        w0, w, V = fit_epochs(
+            _backend.fm_fit_multiclass, self.average,
             X, y_idx, params,
             optimizer=self.optimizer,
             learning_rate=self.learning_rate,
@@ -595,6 +609,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
             epsilon=self.epsilon,
             ftrl_beta=self.ftrl_beta,
             batch_size=self.batch_size,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
             sample_weight=sw,
             backend=self.backend,
             **opt,
@@ -658,6 +673,7 @@ class FMClassifier(ClassifierMixin, _FMBase):
                 row_orders=row_orders[e : e + 1], label_smoothing=self.label_smoothing,
                 beta_1=self.beta_1, beta_2=self.beta_2, epsilon=self.epsilon,
                 ftrl_beta=self.ftrl_beta, batch_size=self.batch_size, sample_weight=sw_tr,
+                n_jobs=_resolve_n_jobs(self.n_jobs),
                 state=state, adam_state=adam_state, ftrl_state=ftrl_state,
                 backend=self.backend,
             )
@@ -665,7 +681,10 @@ class FMClassifier(ClassifierMixin, _FMBase):
         def evaluate():
             logits = np.column_stack(
                 [
-                    _backend.fm_predict_fast(X_val, float(work[0][c]), work[1][c], work[2][c])
+                    _backend.fm_predict_fast(
+                        X_val, float(work[0][c]), work[1][c], work[2][c],
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
+                    )
                     for c in range(n_classes)
                 ]
             )
@@ -675,7 +694,8 @@ class FMClassifier(ClassifierMixin, _FMBase):
             return (work[0].copy(), work[1].copy(), work[2].copy())
 
         best, n_iter = run_epochs(
-            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot
+            self.max_iter, self.patience, self.min_delta, train_epoch, evaluate, snapshot,
+            averaged=work if self.average else None,
         )
         w0, w, V = best
         out_dtype = np.float32 if self.dtype == "float32" else np.float64
@@ -693,12 +713,16 @@ class FMClassifier(ClassifierMixin, _FMBase):
             return np.column_stack(
                 [
                     _backend.fm_predict_fast(
-                        X, float(self.w0_[c]), self.w_[c], self.V_[c], backend=self.backend
+                        X, float(self.w0_[c]), self.w_[c], self.V_[c], backend=self.backend,
+                        n_jobs=_resolve_n_jobs(self.n_jobs),
                     )
                     for c in range(self.V_.shape[0])
                 ]
             )
-        return _backend.fm_predict_fast(X, self.w0_, self.w_, self.V_, backend=self.backend)
+        return _backend.fm_predict_fast(
+            X, self.w0_, self.w_, self.V_, backend=self.backend,
+            n_jobs=_resolve_n_jobs(self.n_jobs),
+        )
 
     def predict_proba(self, X):
         scores = self.decision_function(X)
@@ -743,6 +767,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         l1_linear=0.0,
         l1_factors=0.0,
         ftrl_beta=1.0,
+        average=False,
     ):
         self.n_factors = n_factors
         self.optimizer = optimizer
@@ -768,6 +793,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         self.l1_linear = l1_linear
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
+        self.average = average
 
     def fit(self, X, y, sample_weight=None, eval_set=None, *, eval_metric=None):
         """Fit the regressor. A callable eval_metric(y_true, y_pred) is minimized
@@ -793,6 +819,7 @@ class FMRegressor(RegressorMixin, _FMBase):
         """Incremental fit on a chunk: one pass in natural row order, continuing the
         optimizer state. See docs/api_design.md."""
         self._validate_common()
+        check_incremental(self)
         first_call = not hasattr(self, "n_features_in_")
         X = _validate_X(self, X, reset=first_call)
         sw = _check_sample_weight(sample_weight, X.shape[0])
