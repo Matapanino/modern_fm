@@ -56,8 +56,9 @@ def make_opt_state_fwfm(optimizer, w0, w, V, R):
 
 def check_incremental(estimator):
     """Options that need the whole data of a `fit` have no meaning for a stream of chunks."""
-    if estimator.average:
-        raise ValueError("partial_fit does not support average=True")
+    for name in ("average", "standardize_target"):
+        if getattr(estimator, name, False):
+            raise ValueError(f"partial_fit does not support {name}=True")
 
 
 def partial_fit_classes(estimator, y, classes):
@@ -99,7 +100,7 @@ def warm_resume(estimator, *, isolated=False):
     return None
 
 
-def warm_resume_fwfm(estimator):
+def warm_resume_fwfm(estimator, *, isolated=False):
     """`warm_resume` for FwFM estimators (four parameter groups incl. `r_`)."""
     if estimator.warm_start and hasattr(estimator, "w0_"):
         multiclass = np.ndim(estimator.w0_) > 0
@@ -110,6 +111,8 @@ def warm_resume_fwfm(estimator):
         opt = getattr(estimator, "_opt_state", None)
         if opt is None:
             opt = make_opt_state_fwfm(estimator.optimizer, w0, w, V, R)
+        if isolated:
+            return (w0, w, V, R), deepcopy(opt)
         estimator._opt_state = opt
         return (w0, w, V, R), opt
     estimator._opt_state = None

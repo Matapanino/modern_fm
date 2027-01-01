@@ -10,10 +10,13 @@ from modern_fm import (
     FMClassifier,
     FMRegressor,
     FwFMClassifier,
+    FwFMRegressor,
     NotFittedError,
 )
 
-ESTIMATORS = [FMClassifier, FMRegressor, FFMClassifier, FFMRegressor, FwFMClassifier]
+ESTIMATORS = [
+    FMClassifier, FMRegressor, FFMClassifier, FFMRegressor, FwFMClassifier, FwFMRegressor,
+]
 
 
 def _fit(cls, seed=0):
@@ -23,7 +26,7 @@ def _fit(cls, seed=0):
     model = cls(random_state=0, max_iter=20)
     if cls in (FFMClassifier, FwFMClassifier):
         model.fit(X, y, field_ids=np.arange(5) % 2)
-    elif cls is FFMRegressor:
+    elif cls in (FFMRegressor, FwFMRegressor):
         model.fit(X, X[:, 0], field_ids=np.arange(5) % 2)
     elif cls is FMRegressor:
         model.fit(X, X[:, 0])
@@ -40,7 +43,7 @@ def test_save_load_preserves_predictions(cls, tmp_path):
     loaded = cls.load_model(path)
     np.testing.assert_array_equal(loaded.predict(X), model.predict(X))
     assert loaded.get_params() == model.get_params()
-    if cls not in (FMRegressor, FFMRegressor):
+    if cls not in (FMRegressor, FFMRegressor, FwFMRegressor):
         np.testing.assert_array_equal(loaded.predict_proba(X), model.predict_proba(X))
         np.testing.assert_array_equal(loaded.classes_, model.classes_)
 

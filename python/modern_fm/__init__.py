@@ -3,7 +3,7 @@
 from ._base import NotFittedError
 from .ffm import FFMClassifier, FFMRegressor
 from .fm import FMClassifier, FMRegressor
-from .fwfm import FwFMClassifier
+from .fwfm import FwFMClassifier, FwFMRegressor
 from .libffm import dump_libffm, load_libffm
 from .pooling import BiInteractionPooling
 from .preprocessing import CategoricalEncoder
@@ -16,6 +16,7 @@ __all__ = [
     "FFMClassifier",
     "FFMRegressor",
     "FwFMClassifier",
+    "FwFMRegressor",
     "BiInteractionPooling",
     "CategoricalEncoder",
     "NotFittedError",

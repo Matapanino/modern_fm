@@ -8,6 +8,7 @@ from modern_fm import (
     FMClassifier,
     FMRegressor,
     FwFMClassifier,
+    FwFMRegressor,
 )
 from modern_fm.losses import logistic_loss
 from sklearn.base import clone
@@ -15,6 +16,7 @@ from sklearn.base import clone
 CASES = [
     (FMClassifier, 2), (FMClassifier, 3), (FMRegressor, 0), (FFMClassifier, 2),
     (FFMClassifier, 3), (FFMRegressor, 0), (FwFMClassifier, 2), (FwFMClassifier, 3),
+    (FwFMRegressor, 0),
 ]
 EPOCHS = 4
 
