@@ -93,8 +93,9 @@ proba = model.predict_proba(encoder.transform(X_test))
 ```
 
 Missing values get a column of their own. `average=True` keeps the mean of the per-epoch
-parameters instead of the last ones; compare both on validation data. For a regression
-target with a large mean or spread, see `examples/tabular.py`.
+parameters instead of the last ones. It needs more epochs, so raise `max_iter` until
+early stopping ends the fit, and compare both on validation data. For a regression target
+with a large mean or spread, see `examples/tabular.py`.
 
 ### More
 

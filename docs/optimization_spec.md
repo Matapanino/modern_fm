@@ -127,8 +127,9 @@ and does not change the path. With early stopping, the validation metric is that
 `mean_t`, and the best `mean_t` is restored.
 
 The mean lags behind `theta_t`. It helps a little when the last epochs only move the
-parameters back and forth, and it hurts when the loss still falls clearly at the last
-epoch. Compare both on validation data.
+parameters back and forth, and it hurts when `max_iter` ends the fit while the loss
+still falls. Set `max_iter` high enough for early stopping to end it, and compare both
+on validation data.
 
 ## Mini-batch (v0.2)
 
