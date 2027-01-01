@@ -50,6 +50,7 @@ and `CalibratedClassifierCV` work directly.
 | `FFMClassifier` | Field-aware FM | binary + multiclass (softmax) |
 | `FFMRegressor` | Field-aware FM | regression |
 | `FwFMClassifier` | Field-weighted FM | binary + multiclass (softmax) |
+| `FwFMRegressor` | Field-weighted FM | regression |
 
 The exact formulas live in the [math spec](math_spec.md) and the
 [FwFM math spec](math_spec_fwfm.md); training updates in the

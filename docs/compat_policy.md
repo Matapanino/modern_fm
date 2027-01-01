@@ -8,8 +8,8 @@ on, this document is the contract for what may change when.
 The public surface — covered by SemVer — is exactly:
 
 1. **Names exported in `modern_fm.__all__`**: `FMClassifier`, `FMRegressor`,
-   `FFMClassifier`, `FFMRegressor`, `FwFMClassifier`, `BiInteractionPooling`,
-   `CategoricalEncoder`, `NotFittedError`, `load_libffm`, `dump_libffm`,
+   `FFMClassifier`, `FFMRegressor`, `FwFMClassifier`, `FwFMRegressor`,
+   `BiInteractionPooling`, `CategoricalEncoder`, `NotFittedError`, `load_libffm`, `dump_libffm`,
    `__version__`.
 2. **Their documented methods and constructor parameters** as specified in
    `docs/api_design.md` — `fit` / `predict` / `predict_proba` /

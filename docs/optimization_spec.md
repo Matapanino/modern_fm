@@ -112,6 +112,20 @@ Adam. `l1_* > 0` with a non-FTRL optimizer raises `ValueError`.
 - early stopping: evaluate `eval_metric` on eval_set each epoch; stop after
   `patience` epochs without `min_delta` improvement; optionally restore best
 
+## Averaging
+
+With `average=True` the fitted parameters are the mean of the parameters after each
+epoch, epoch `t` having weight `t`:
+
+```
+mean_1 = theta_1
+mean_t = mean_{t-1} + 2 / (t + 1) * (theta_t - mean_{t-1})
+```
+
+Training itself goes on from `theta_t`, so the mean is free of extra hyperparameters
+and does not change the path. With early stopping, the validation metric is that of
+`mean_t`, and the best `mean_t` is restored.
+
 ## Mini-batch (v0.2)
 
 Each epoch's shuffled row order is consumed in contiguous chunks of `batch_size`

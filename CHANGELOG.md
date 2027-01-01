@@ -10,6 +10,12 @@ All notable changes to `modern_fm` are documented here. This project adheres to
   validation target now produces one error per observation.
 - Fix Adam with early stopping in FM and FFM (binary and regression): `beta_1`,
   `beta_2` and `epsilon` were ignored there and the defaults were used.
+- `CategoricalEncoder(numeric_features=[...])` encodes numeric columns by linear
+  interpolation between quantile knots, so that the models can learn curves from them.
+- `average=True` on every estimator keeps the mean of the per-epoch parameters.
+- `standardize_target=True` on the regressors, for targets with a large mean or spread.
+- Add `FwFMRegressor`.
+- `CategoricalEncoder` accepts missing values in object columns.
 - Train faster on the CPU. Per-row training (`batch_size=1`) takes about a third of
   the time for FM and FFM and about three quarters for FwFM; mini-batches gain too.
 - `n_jobs` no longer changes the result, not even in the last bits. It now also
