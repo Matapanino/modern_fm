@@ -31,6 +31,33 @@ def _check_2d(X):
     return X
 
 
+def _missing(x):
+    """None and NaN among Python objects. They have no order relative to strings."""
+    if x.dtype != object:
+        return np.zeros(len(x), dtype=bool)
+    return np.array([v is None or v != v for v in x], dtype=bool)
+
+
+def _categories(x):
+    """Sorted distinct values of one column. Missing objects are one category, the last."""
+    missing = _missing(x)
+    cats = np.unique(x[~missing])
+    return np.append(cats, np.nan) if missing.any() else cats
+
+
+def _lookup(x, cats):
+    """(position in `cats`, whether it is there) of every value of one column."""
+    missing, named = _missing(x), cats[~_missing(cats)]
+    idx = np.full(len(x), len(named))
+    idx[~missing] = np.searchsorted(named, x[~missing])
+    # searchsorted gives an insertion point; the value is a known
+    # category only when it lands exactly on an existing entry.
+    known = idx < len(named)
+    known[known] = named[idx[known]] == x[known]
+    known[missing] = len(named) < len(cats)
+    return idx, known
+
+
 def _knots(x, n_knots):
     """Distinct quantiles of the finite values of one column."""
     x = x.astype(np.float64)
@@ -79,7 +106,8 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
 
     Learned attributes
     ------------------
-    categories_ : list, the sorted categories of each input column (None if numeric).
+    categories_ : list, the sorted categories of each input column (None if numeric). In
+        an object column, missing values (None or NaN) are one category, the last.
     knots_ : list, the sorted knots of each input column (None if categorical).
     field_ids_ : (n_features_out_,) int64, source column of each output column.
     n_features_in_, n_features_out_, n_fields_ : ints.
@@ -98,7 +126,7 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
         X = _check_2d(X)
         n_cols = X.shape[1]
         numeric = self._check_numeric(n_cols)
-        self.categories_ = [None if c in numeric else np.unique(X[:, c]) for c in range(n_cols)]
+        self.categories_ = [None if c in numeric else _categories(X[:, c]) for c in range(n_cols)]
         self.knots_ = [_knots(X[:, c], self.n_knots) if c in numeric else None
                        for c in range(n_cols)]
         sizes = np.array(
@@ -143,14 +171,7 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
                 cols.append(self.offsets_[c] + col)
                 data.append(weight)
                 continue
-            cats = self.categories_[c]
-            vals = X[:, c]
-            idx = np.searchsorted(cats, vals)
-            in_bounds = idx < len(cats)
-            # searchsorted gives an insertion point; the value is a known
-            # category only when it lands exactly on an existing entry.
-            known = in_bounds.copy()
-            known[in_bounds] = cats[idx[in_bounds]] == vals[in_bounds]
+            idx, known = _lookup(X[:, c], self.categories_[c])
             if self.handle_unknown == "error" and not known.all():
                 raise ValueError(f"unknown category in column {c}")
             r = np.nonzero(known)[0]

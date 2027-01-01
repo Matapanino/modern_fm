@@ -168,3 +168,22 @@ def test_fm_learns_a_curve_from_the_knots():
     curve = FMRegressor(**kw).fit(Z, y).predict(Z)
     line = FMRegressor(**kw).fit(x, y).predict(x)
     assert np.mean((curve - y) ** 2) < 0.1 * np.mean((line - y) ** 2)
+
+
+@pytest.mark.parametrize("gap", [None, np.nan])
+def test_missing_strings_are_a_category(gap):
+    X = np.array([["b"], [gap], ["a"], ["b"]], dtype=object)
+    enc = CategoricalEncoder(handle_unknown="error").fit(X)
+    assert list(enc.categories_[0][:2]) == ["a", "b"] and enc.n_features_out_ == 3
+    np.testing.assert_array_equal(
+        enc.transform(X).toarray(), [[0, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    )
+
+
+def test_missing_strings_unseen_in_fit_are_unknown():
+    X = np.array([["b"], ["a"]], dtype=object)
+    gap = np.array([[None], ["a"]], dtype=object)
+    np.testing.assert_array_equal(CategoricalEncoder().fit(X).transform(gap).toarray(),
+                                  [[0, 0], [1, 0]])
+    with pytest.raises(ValueError, match="unknown category"):
+        CategoricalEncoder(handle_unknown="error").fit(X).transform(gap)
