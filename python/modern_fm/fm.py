@@ -4,8 +4,8 @@ Binary classification (logistic loss), multiclass classification (softmax loss),
 and regression (squared loss), trained through `_backend` (Rust when built, NumPy
 reference otherwise). Configurable `batch_size` (mini-batch gradient averaging;
 batch_size=1 is per-row SGD) and `n_jobs` threads per mini-batch. Supports
-class_weight, sample_weight, label_smoothing, early stopping/eval_set, and save/load. Training always runs in
-float64; learned attributes are stored in the requested `dtype`.
+class_weight, sample_weight, label_smoothing, early stopping/eval_set, and
+save/load. Training always runs in float64; learned attributes are stored in the requested `dtype`.
 
 Optimizers: SGD, AdaGrad, Adam ("adam", with beta_1/beta_2/epsilon), and
 FTRL-Proximal ("ftrl", with l1_linear/l1_factors/ftrl_beta; L1 yields exact zeros).

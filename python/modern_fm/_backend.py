@@ -187,8 +187,8 @@ def fm_fit(
     Up to `n_jobs` (>= 1) threads share a batch, which does not change the result.
     `beta_1`/`beta_2`/`epsilon` apply only when optimizer == "adam". `state` carries
     AdaGrad accumulators in/out for epoch-by-epoch training (early stopping);
-    `adam_state` / `ftrl_state` do the same for the Adam moments / FTRL (z, n) state — all three round-trip
-    through the Rust kernel. The reference fallback is always serial.
+    `adam_state` / `ftrl_state` do the same for the Adam moments / FTRL (z, n)
+    state — all three round-trip through the Rust kernel. The reference fallback is always serial.
 
     `backend="cuda"` accumulates each batch's data-gradient on the GPU and
     keeps the optimizer flush (and all optimizer state) on the CPU
