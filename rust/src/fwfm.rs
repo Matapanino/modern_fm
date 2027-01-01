@@ -653,6 +653,7 @@ mod tests {
         predict(&Rows::Dense { x, n_features }, n_rows, field_ids, w0, w, v, r, n_fields, k, 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn predict_csr(csr: &CsrView, field_ids: &[i64], w0: f64, w: &[f64], v: &[f64], r: &[f64], n_fields: usize, k: usize) -> Vec<f64> {
         predict(&Rows::Csr(csr), csr.n_rows(), field_ids, w0, w, v, r, n_fields, k, 1)
     }
