@@ -290,6 +290,20 @@ Shipped 2026-07-02 (additive minor under `docs/compat_policy.md`):
   release workflow (`linux-wheel-check`: CPU-only import, `has_cuda() is
   False`, full suite, auditwheel).
 
+## Unreleased — stronger on tables, faster on the CPU
+
+Additive under `docs/compat_policy.md`; the defaults train the same models as 1.1.2
+up to rounding.
+
+- Numeric columns in `CategoricalEncoder`, `average`, `standardize_target`,
+  `FwFMRegressor` (docs/api_design.md, docs/optimization_spec.md).
+- CPU kernels: rows trained in place, batches split by feature so that `n_jobs` does
+  not change the result, parallel prediction, FwFM over field sums.
+
+Tried on public tables and left out: a base score from a boosted tree model (a plain
+weighted mean of the two predictions was better), leaving out products inside a field,
+several knot resolutions at once.
+
 ## Post-1.1 — model variants & GPU
 
 - AFM, FEFM/FmFM (each gets its own math spec first, per the FwFM template)
