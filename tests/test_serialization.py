@@ -95,11 +95,10 @@ def test_save_model_carries_format_version(tmp_path):
 
 @pytest.mark.parametrize("cls", ESTIMATORS)
 def test_estimator_pickled_by_an_older_version(cls):
-    """Parameters that 1.1 did not have take their defaults."""
+    """A parameter that 1.1 did not have takes its default."""
     model, X = _fit(cls)
     expected = model.predict(X)
-    for name in ("average", "standardize_target"):
-        model.__dict__.pop(name, None)
+    del model.__dict__["average"]
     np.testing.assert_array_equal(model.predict(X), expected)
     assert model.get_params()["average"] is False
     clone(model)

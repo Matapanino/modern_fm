@@ -56,18 +56,14 @@ FMClassifier.load_model(path)
 ```
 
 `FMRegressor` is identical minus `loss`/`class_weight`/`label_smoothing`/
-`predict_proba`/`decision_function` (loss is squared error), plus
-`standardize_target`.
+`predict_proba`/`decision_function` (loss is squared error).
 
 ### The unit of the target
 
 The step size of the optimizers does not grow with the target. A target with a large
 mean or spread, such as a price, is therefore learned slowly or not at all.
-`standardize_target=True` (all three regressors) fits `(y - mean) / scale`, with the
-weighted mean and standard deviation of the training target, and folds both back into
-`w0_`, `w_` and `V_`. Predictions, `eval_metric` and `min_delta` keep the original
-unit; `l2_*` and `learning_rate` act on the standardized target. It cannot be combined
-with `partial_fit` or `warm_start`, which do not see the whole target.
+Fit `(y - mean) / scale` instead, pass the target of `eval_set` in the same unit, and
+turn the predictions back with `mean + scale * model.predict(X)`.
 
 ### Regression validation
 
@@ -214,8 +210,7 @@ dump_libffm(path, X, y, field_ids)         # round-trips
 
 ## Partial fit / warm start (incremental & streaming training)
 
-All estimators support incremental training, except with `average=True` or
-`standardize_target=True`:
+All estimators support incremental training, except with `average=True`:
 
 ```python
 model.partial_fit(X, y, classes=None, sample_weight=None)                  # FM*

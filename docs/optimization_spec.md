@@ -126,6 +126,10 @@ Training itself goes on from `theta_t`, so the mean is free of extra hyperparame
 and does not change the path. With early stopping, the validation metric is that of
 `mean_t`, and the best `mean_t` is restored.
 
+The mean lags behind `theta_t`. It helps a little when the last epochs only move the
+parameters back and forth, and it hurts when the loss still falls clearly at the last
+epoch. Compare both on validation data.
+
 ## Mini-batch (v0.2)
 
 Each epoch's shuffled row order is consumed in contiguous chunks of `batch_size`

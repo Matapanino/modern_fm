@@ -47,7 +47,6 @@ from ._reference_train import (
     new_adam_state_fwfm,
     new_ftrl_state_fwfm,
 )
-from ._regression import fit_regression
 from .ffm import _FFMBase
 from .fm import (
     _check_n_top,
@@ -531,7 +530,6 @@ class FwFMRegressor(RegressorMixin, _FwFMBase):
         l1_factors=0.0,
         ftrl_beta=1.0,
         average=False,
-        standardize_target=False,
     ):
         self.n_factors = n_factors
         self.optimizer = optimizer
@@ -558,7 +556,6 @@ class FwFMRegressor(RegressorMixin, _FwFMBase):
         self.l1_factors = l1_factors
         self.ftrl_beta = ftrl_beta
         self.average = average
-        self.standardize_target = standardize_target
 
     def fit(
         self, X, y, field_ids=None, sample_weight=None, eval_set=None, *, eval_metric=None
@@ -576,11 +573,13 @@ class FwFMRegressor(RegressorMixin, _FwFMBase):
         check_consistent_length(X, y)
         if not np.all(np.isfinite(y)):
             raise ValueError("y contains NaN or infinity")
-        eval_val = None
-        if eval_set is not None:
-            Xv, yv = regression_eval_set(eval_set)
-            eval_val = (_validate_X(self, Xv, reset=False), yv)
-        return fit_regression(self, X, y, sw, eval_val, metric)
+        if self.early_stopping or eval_set is not None:
+            eval_val = None
+            if eval_set is not None:
+                Xv, yv = regression_eval_set(eval_set)
+                eval_val = (_validate_X(self, Xv, reset=False), yv)
+            return self._fit_es(X, y, y, "squared", sw, eval_val, eval_metric=metric)
+        return self._fit_core(X, y, "squared", sample_weight=sw)
 
     def partial_fit(self, X, y, field_ids=None, sample_weight=None):
         """Incremental fit on a chunk: one pass in natural row order, continuing the

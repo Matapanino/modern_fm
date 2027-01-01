@@ -295,14 +295,15 @@ Shipped 2026-07-02 (additive minor under `docs/compat_policy.md`):
 Additive under `docs/compat_policy.md`; the defaults train the same models as 1.1.2
 up to rounding.
 
-- Numeric columns in `CategoricalEncoder`, `average`, `standardize_target`,
-  `FwFMRegressor` (docs/api_design.md, docs/optimization_spec.md).
+- Numeric columns in `CategoricalEncoder`, `average`, `FwFMRegressor`
+  (docs/api_design.md, docs/optimization_spec.md).
 - CPU kernels: rows trained in place, batches split by feature so that `n_jobs` does
   not change the result, parallel prediction, FwFM over field sums.
 
 Tried on public tables and left out: a base score from a boosted tree model (a plain
 weighted mean of the two predictions was better), leaving out products inside a field,
-several knot resolutions at once.
+several knot resolutions at once, and a `standardize_target` option of the regressors
+(no gain on tables that were kept for confirmation).
 
 ## Post-1.1 — model variants & GPU
 

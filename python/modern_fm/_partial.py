@@ -55,10 +55,9 @@ def make_opt_state_fwfm(optimizer, w0, w, V, R):
 
 
 def check_incremental(estimator):
-    """Options that need the whole data of a `fit` have no meaning for a stream of chunks."""
-    for name in ("average", "standardize_target"):
-        if getattr(estimator, name, False):
-            raise ValueError(f"partial_fit does not support {name}=True")
+    """A stream of chunks has no epochs to average over."""
+    if estimator.average:
+        raise ValueError("partial_fit does not support average=True")
 
 
 def partial_fit_classes(estimator, y, classes):
