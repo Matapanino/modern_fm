@@ -219,3 +219,29 @@ def test_encoder_pickled_by_an_older_version():
         del enc.__dict__[name]  # as unpickled from 1.1
     assert enc.get_params()["numeric_features"] is None
     np.testing.assert_array_equal(enc.transform(X).toarray(), [[1, 0, 1, 0], [0, 1, 0, 1]])
+
+
+def test_few_values_get_one_knot_each():
+    _, enc = _numeric([0.0, 1.0], n_knots=16)
+    np.testing.assert_array_equal(enc.knots_[0], [0.0, 1.0])
+    _, enc = _numeric([0.0, 0.0, 1.0, 5.0], n_knots=4)
+    np.testing.assert_array_equal(enc.knots_[0], [0.0, 1.0, 5.0])
+
+
+@pytest.mark.parametrize(
+    "x",
+    [
+        np.array([2.0, np.nan, 1.0, np.nan]),
+        np.array(["2024-01-02", "NaT", "2024-01-01", "NaT"], dtype="datetime64[D]"),
+    ],
+)
+def test_nan_in_a_typed_column_is_the_last_category(x):
+    enc = CategoricalEncoder(handle_unknown="error")
+    Z = enc.fit_transform(x[:, None])
+    np.testing.assert_array_equal(Z.toarray(), [[0, 1, 0], [0, 0, 1], [1, 0, 0], [0, 0, 1]])
+    assert len(enc.categories_[0]) == 3
+
+
+def test_numeric_features_rejects_a_mask():
+    with pytest.raises(ValueError, match="numeric_features"):
+        CategoricalEncoder(numeric_features=[False, True]).fit(np.ones((3, 2)))

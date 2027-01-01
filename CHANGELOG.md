@@ -13,9 +13,10 @@ All notable changes to `modern_fm` are documented here. This project adheres to
 - `CategoricalEncoder(numeric_features=[...])` encodes numeric columns by linear
   interpolation between quantile knots, so that the models can learn curves from them.
 - `average=True` on every estimator keeps the mean of the per-epoch parameters.
-- `standardize_target=True` on the regressors, for targets with a large mean or spread.
 - Add `FwFMRegressor`.
-- `CategoricalEncoder` accepts missing values in object columns.
+- `CategoricalEncoder` accepts missing values in object columns. NaN in a float column
+  is now a category of its own; it raised an error under `handle_unknown="error"` and
+  was dropped under `"ignore"`.
 - Train faster on the CPU. Per-row training (`batch_size=1`) takes about a third of
   the time for FM and FFM and less than half for FwFM; mini-batches gain too. FwFM now
   sums each field first, so its cost grows with the number of fields in a row and no

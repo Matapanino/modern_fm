@@ -39,23 +39,24 @@ def _is_missing(value):
 
 
 def _missing(x):
-    """None, NaN and pandas.NA in an object column. They have no order relative to
-    strings."""
+    """None, NaN, NaT and pandas.NA, which cannot be sorted or compared."""
     if x.dtype != object:
-        return np.zeros(len(x), dtype=bool)
+        return x != x
     return np.array([_is_missing(value) for value in x], dtype=bool)
 
 
 def _numbers(x):
-    """A numeric column as float64, with NaN for missing objects."""
+    """A numeric column as float64, with NaN for missing values."""
     return np.where(_missing(x), np.nan, x).astype(np.float64)
 
 
 def _categories(x):
-    """Sorted distinct values of one column. Missing objects are one category, the last."""
+    """Sorted distinct values of one column. Missing values are one category, the last."""
     missing = _missing(x)
     cats = np.unique(x[~missing])
-    return np.append(cats, np.nan) if missing.any() else cats
+    if not missing.any():
+        return cats
+    return np.append(cats, np.nan if x.dtype == object else x[missing][:1])
 
 
 def _lookup(x, cats):
@@ -73,14 +74,15 @@ def _lookup(x, cats):
 
 def _knots(x, n_knots):
     """`n_knots` distinct quantiles of the finite values of one column (or all of its
-    values, if fewer). Where a frequent value takes several quantiles, the other values
-    fill up the rest."""
+    values, if no more). Where a frequent value takes several quantiles, the other
+    values fill up the rest."""
     x = _numbers(x)
     x = x[np.isfinite(x)]
-    if len(x) == 0:
-        return x
-    knots, values = np.unique(np.quantile(x, np.linspace(0, 1, n_knots))), np.unique(x)
-    free = min(n_knots, len(values)) - len(knots)
+    values = np.unique(x)
+    if len(values) <= n_knots:
+        return values
+    knots = np.unique(np.quantile(x, np.linspace(0, 1, n_knots)))
+    free = n_knots - len(knots)
     if free > 0:
         others = np.setdiff1d(values, knots)
         at = (np.arange(free) + 0.5) / free
@@ -170,9 +172,11 @@ class CategoricalEncoder(TransformerMixin, BaseEstimator):
 
     def _check_numeric(self, n_cols):
         columns = [] if self.numeric_features is None else list(self.numeric_features)
-        if not all(isinstance(c, (int, np.integer)) and 0 <= c < n_cols for c in columns) or len(
-            set(columns)
-        ) < len(columns):
+        valid = all(
+            isinstance(c, (int, np.integer)) and not isinstance(c, bool) and 0 <= c < n_cols
+            for c in columns
+        )
+        if not valid or len(set(columns)) < len(columns):
             raise ValueError(
                 f"numeric_features must be distinct column indices below {n_cols}, "
                 f"got {self.numeric_features!r}"
